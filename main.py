@@ -52,6 +52,7 @@ def download_reel_video(url: str) -> bytes:
         cmd = [
             "yt-dlp",
             "--no-playlist",
+            "--no-warnings",
             "-f",
             "mp4/best",
             "-o",
@@ -60,25 +61,26 @@ def download_reel_video(url: str) -> bytes:
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
-            raise RuntimeError(f"yt-dlp failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            raise RuntimeError(f"Reel download error: {err_msg}")
 
-        downloaded_files = [
+        files = [
             os.path.join(tmpdir, f)
             for f in os.listdir(tmpdir)
             if os.path.isfile(os.path.join(tmpdir, f))
         ]
-        if not downloaded_files:
-            raise RuntimeError("Video file download nahi hui")
+        if not files:
+            raise RuntimeError("Downloaded video file not found")
 
-        with open(downloaded_files[0], "rb") as f:
+        with open(files[0], "rb") as f:
             return f.read()
 
 
 def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN ya TELEGRAM_CHANNEL_ID set nahi hai")
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID")
 
-    tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
     files = {"video": ("reel.mp4", video_bytes, "video/mp4")}
     data = {
         "chat_id": str(TELEGRAM_CHANNEL_ID).strip(),
@@ -86,11 +88,11 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     }
 
     with httpx.Client(timeout=120.0) as client:
-        resp = client.post(tg_url, data=data, files=files)
+        resp = client.post(api_url, data=data, files=files)
         payload = resp.json()
 
     if not resp.is_success or not payload.get("ok"):
-        raise RuntimeError(f"Telegram sendVideo failed: {payload}")
+        raise RuntimeError(f"Telegram upload failed: {payload}")
 
     message_id = payload["result"]["message_id"]
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id)
