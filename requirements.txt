@@ -1,8 +1,7 @@
 fastapi
 uvicorn
-yt-dlp
-google-genai
 supabase
-requests
-python-multipart
 httpx
+google-genai
+yt-dlp
+pydantic
