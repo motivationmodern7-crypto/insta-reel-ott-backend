@@ -1,10 +1,10 @@
 import base64
+import json
 import os
 import re
 import subprocess
 import tempfile
 import uuid
-from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -25,11 +25,11 @@ app.add_middleware(
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_SERVICE_KEY"]
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
-THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails")
+THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -50,14 +50,23 @@ def build_telegram_link(chat_id: str, message_id: int) -> str:
     return f"https://t.me/{clean_username}/{message_id}"
 
 
-def download_reel_media(url: str) -> tuple[bytes, bytes | None, str]:
+def clean_caption_text(raw: str) -> str:
+    # Hashtags aur extra whitespace clean karein
+    no_tags = re.sub(r"#\S+", "", raw or "")
+    cleaned = re.sub(r"\s+", " ", no_tags).strip()
+    return cleaned
+
+
+def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
+        info_template = os.path.join(tmpdir, "reel")
         cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
             "--write-thumbnail",
+            "--write-info-json",
             "--convert-thumbnails",
             "jpg",
             "-f",
@@ -82,6 +91,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str]:
         video_bytes = None
         thumb_bytes = None
         thumb_ext = "jpg"
+        caption_context = ""
 
         for fname in os.listdir(tmpdir):
             fpath = os.path.join(tmpdir, fname)
@@ -95,11 +105,21 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str]:
                 thumb_ext = "png" if lower.endswith(".png") else ("webp" if lower.endswith(".webp") else "jpg")
                 with open(fpath, "rb") as tf:
                     thumb_bytes = tf.read()
+            elif lower.endswith(".info.json"):
+                try:
+                    with open(fpath, "r", encoding="utf-8") as jf:
+                        info = json.load(jf)
+                    desc = clean_caption_text(info.get("description") or info.get("title") or "")
+                    uploader = (info.get("uploader") or info.get("channel") or "").strip()
+                    parts = [p for p in [uploader, desc[:300]] if p]
+                    caption_context = " — ".join(parts)
+                except Exception:
+                    pass
 
         if not video_bytes:
             raise RuntimeError("Downloaded video file not found")
 
-        return video_bytes, thumb_bytes, thumb_ext
+        return video_bytes, thumb_bytes, thumb_ext, caption_context
 
 
 def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: str) -> str | None:
@@ -115,8 +135,7 @@ def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: s
             file=thumb_bytes,
             file_options={"content-type": content_type, "upsert": "true"},
         )
-        public_url = supabase.storage.from_(THUMBNAIL_BUCKET).get_public_url(object_path)
-        return public_url
+        return supabase.storage.from_(THUMBNAIL_BUCKET).get_public_url(object_path)
     except Exception:
         return None
 
@@ -128,7 +147,7 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
     files = {"video": ("reel.mp4", video_bytes, "video/mp4")}
     data = {
-        "chat_id": str(TELEGRAM_CHANNEL_ID).strip(),
+        "chat_id": TELEGRAM_CHANNEL_ID,
         "caption": caption[:1024],
     }
 
@@ -143,20 +162,25 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id)
 
 
-def classify_reel(url: str, custom_title: str | None) -> tuple[str, str]:
-    parsed = urlparse(url)
-    clean_path = re.sub(r"[-_/]+", " ", parsed.path).strip() or "Instagram Reel"
-    fallback_title = custom_title.strip() if custom_title else clean_path[:60]
+def classify_reel(url: str, custom_title: str | None, context_text: str) -> tuple[str, str]:
+    fallback_title = (
+        custom_title.strip()
+        if custom_title
+        else (context_text[:65].strip() if context_text else "Saved Instagram Reel")
+    )
 
     if not genai_client:
-        return fallback_title, "Reels"
+        return fallback_title[:80], "Entertainment"
 
     try:
         prompt = (
-            f"Given this Instagram Reel URL: {url} and optional title: {custom_title or 'none'}, "
-            "return ONLY two lines:\n"
-            "TITLE: <short clean title up to 6 words>\n"
-            "CATEGORY: <single category like Entertainment, Education, Tech, Motivation, Fitness, Comedy, Other>"
+            "Analyze this Instagram Reel details and generate a crisp, engaging OTT title (3 to 6 words, "
+            "no hashtags, no generic words like 'Instagram Reel Video') and a single category.\n"
+            f"Context: {context_text or 'No caption available'}\n"
+            f"URL: {url}\n"
+            "Reply ONLY in this exact format:\n"
+            "TITLE: <3-6 word catchy title>\n"
+            "CATEGORY: <Entertainment | Lifestyle | Motivation | Fitness | Comedy | Tech | Education | Travel | Other>"
         )
         resp = genai_client.models.generate_content(
             model="gemini-2.5-flash",
@@ -165,15 +189,16 @@ def classify_reel(url: str, custom_title: str | None) -> tuple[str, str]:
         text = (resp.text or "").strip()
         title_match = re.search(r"TITLE:\s*(.+)", text, re.IGNORECASE)
         cat_match = re.search(r"CATEGORY:\s*(.+)", text, re.IGNORECASE)
+
         ai_title = (
             custom_title.strip()
             if custom_title
-            else (title_match.group(1).strip() if title_match else fallback_title)
+            else (title_match.group(1).strip().strip('"').strip("'") if title_match else fallback_title)
         )
-        category = cat_match.group(1).strip() if cat_match else "Reels"
+        category = cat_match.group(1).strip().strip('"').strip("'") if cat_match else "Entertainment"
         return ai_title[:80], category[:40]
     except Exception:
-        return fallback_title, "Reels"
+        return fallback_title[:80], "Entertainment"
 
 
 @app.get("/")
@@ -188,8 +213,8 @@ def process_reel(payload: ReelRequest):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     try:
-        ai_title, category = classify_reel(url, payload.title)
-        video_bytes, thumb_bytes, thumb_ext = download_reel_media(url)
+        video_bytes, thumb_bytes, thumb_ext, caption_context = download_reel_media(url)
+        ai_title, category = classify_reel(url, payload.title, caption_context)
         thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, payload.user_id)
         telegram_link = send_video_to_telegram(video_bytes, f"{ai_title} | {category}")
 
