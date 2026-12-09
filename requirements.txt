@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+yt-dlp
+google-genai
+supabase
+requests
+python-multipart
