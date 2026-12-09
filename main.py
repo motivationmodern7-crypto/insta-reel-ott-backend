@@ -1,7 +1,9 @@
+import base64
 import os
 import re
 import subprocess
 import tempfile
+import uuid
 from urllib.parse import urlparse
 
 import httpx
@@ -26,6 +28,8 @@ SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABA
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501")
+IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
+THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -46,34 +50,75 @@ def build_telegram_link(chat_id: str, message_id: int) -> str:
     return f"https://t.me/{clean_username}/{message_id}"
 
 
-def download_reel_video(url: str) -> bytes:
+def download_reel_media(url: str) -> tuple[bytes, bytes | None, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
         cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
             "-f",
             "mp4/best",
             "-o",
             output_template,
-            url,
         ]
+
+        if IG_COOKIES_B64:
+            cookies_path = os.path.join(tmpdir, "cookies.txt")
+            with open(cookies_path, "wb") as cf:
+                cf.write(base64.b64decode(IG_COOKIES_B64))
+            cmd.extend(["--cookies", cookies_path])
+
+        cmd.append(url)
+
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
             raise RuntimeError(f"Reel download error: {err_msg}")
 
-        files = [
-            os.path.join(tmpdir, f)
-            for f in os.listdir(tmpdir)
-            if os.path.isfile(os.path.join(tmpdir, f))
-        ]
-        if not files:
+        video_bytes = None
+        thumb_bytes = None
+        thumb_ext = "jpg"
+
+        for fname in os.listdir(tmpdir):
+            fpath = os.path.join(tmpdir, fname)
+            if not os.path.isfile(fpath):
+                continue
+            lower = fname.lower()
+            if lower.endswith((".mp4", ".webm", ".mkv", ".mov")) and video_bytes is None:
+                with open(fpath, "rb") as vf:
+                    video_bytes = vf.read()
+            elif lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
+                thumb_ext = "png" if lower.endswith(".png") else ("webp" if lower.endswith(".webp") else "jpg")
+                with open(fpath, "rb") as tf:
+                    thumb_bytes = tf.read()
+
+        if not video_bytes:
             raise RuntimeError("Downloaded video file not found")
 
-        with open(files[0], "rb") as f:
-            return f.read()
+        return video_bytes, thumb_bytes, thumb_ext
+
+
+def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: str) -> str | None:
+    if not thumb_bytes:
+        return None
+
+    content_type = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
+    object_path = f"{user_id}/{uuid.uuid4().hex}.{ext}"
+
+    try:
+        supabase.storage.from_(THUMBNAIL_BUCKET).upload(
+            path=object_path,
+            file=thumb_bytes,
+            file_options={"content-type": content_type, "upsert": "true"},
+        )
+        public_url = supabase.storage.from_(THUMBNAIL_BUCKET).get_public_url(object_path)
+        return public_url
+    except Exception:
+        return None
 
 
 def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
@@ -144,17 +189,23 @@ def process_reel(payload: ReelRequest):
 
     try:
         ai_title, category = classify_reel(url, payload.title)
-        video_bytes = download_reel_video(url)
+        video_bytes, thumb_bytes, thumb_ext = download_reel_media(url)
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, payload.user_id)
         telegram_link = send_video_to_telegram(video_bytes, f"{ai_title} | {category}")
 
         row = {
             "user_id": payload.user_id,
             "video_url": telegram_link,
-            "thumbnail_url": None,
+            "thumbnail_url": thumbnail_url,
             "ai_title": ai_title,
             "category": category,
         }
         res = supabase.table("user_reels").insert(row).execute()
-        return {"status": "ok", "telegram_url": telegram_link, "data": res.data}
+        return {
+            "status": "ok",
+            "telegram_url": telegram_link,
+            "thumbnail_url": thumbnail_url,
+            "data": res.data,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
