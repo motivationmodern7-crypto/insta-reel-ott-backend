@@ -4,10 +4,10 @@ import subprocess
 import tempfile
 from urllib.parse import urlparse
 
-import google.generativeai as genai
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from google import genai
 from pydantic import BaseModel
 from supabase import create_client
 
@@ -28,8 +28,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
+genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 class ReelRequest(BaseModel):
@@ -102,18 +101,20 @@ def classify_reel(url: str, custom_title: str | None) -> tuple[str, str]:
     clean_path = re.sub(r"[-_/]+", " ", parsed.path).strip() or "Instagram Reel"
     fallback_title = custom_title.strip() if custom_title else clean_path[:60]
 
-    if not GEMINI_API_KEY:
+    if not genai_client:
         return fallback_title, "Reels"
 
     try:
-        model = genai.GenerativeModel("gemini-2.5-flash")
         prompt = (
             f"Given this Instagram Reel URL: {url} and optional title: {custom_title or 'none'}, "
             "return ONLY two lines:\n"
             "TITLE: <short clean title up to 6 words>\n"
             "CATEGORY: <single category like Entertainment, Education, Tech, Motivation, Fitness, Comedy, Other>"
         )
-        resp = model.generate_content(prompt)
+        resp = genai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
         text = (resp.text or "").strip()
         title_match = re.search(r"TITLE:\s*(.+)", text, re.IGNORECASE)
         cat_match = re.search(r"CATEGORY:\s*(.+)", text, re.IGNORECASE)
