@@ -58,8 +58,10 @@ def clean_caption_text(raw: str) -> str:
 
 def normalize_username(raw_user: str | None, url: str) -> str:
     candidate = (raw_user or "").strip().lstrip("@").strip()
-    if candidate:
-        return f"@{candidate}"
+    if candidate and not candidate.isdigit():
+        if " " not in candidate:
+            return f"@{candidate}"
+        return candidate
 
     parsed = urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
@@ -113,23 +115,39 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
                 with open(fpath, "rb") as vf:
                     video_bytes = vf.read()
             elif lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
-                thumb_ext = "png" if lower.endswith(".png") else ("webp" if lower.endswith(".webp") else "jpg")
+                thumb_ext = (
+                    "png"
+                    if lower.endswith(".png")
+                    else ("webp" if lower.endswith(".webp") else "jpg")
+                )
                 with open(fpath, "rb") as tf:
                     thumb_bytes = tf.read()
             elif lower.endswith(".info.json"):
                 try:
                     with open(fpath, "r", encoding="utf-8") as jf:
                         info = json.load(jf)
-                    raw_username = (
+
+                    raw_uploader = (
+                        info.get("uploader")
+                        or info.get("channel")
+                        or info.get("creator")
+                        or ""
+                    ).strip()
+                    raw_id = str(
                         info.get("uploader_id")
                         or info.get("channel_id")
-                        or info.get("uploader")
-                        or info.get("channel")
                         or ""
-                    )
+                    ).strip()
+
+                    if raw_id and not raw_id.isdigit():
+                        raw_username = raw_id
+                    elif raw_uploader and not raw_uploader.isdigit():
+                        raw_username = raw_uploader
+                    else:
+                        raw_username = raw_uploader or raw_id
+
                     desc = clean_caption_text(info.get("description") or info.get("title") or "")
-                    uploader = clean_caption_text(info.get("uploader") or "")
-                    parts = [p for p in [uploader, desc[:300]] if p]
+                    parts = [p for p in [raw_uploader, desc[:300]] if p]
                     caption_context = " — ".join(parts)
                 except Exception:
                     pass
@@ -145,7 +163,11 @@ def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: s
     if not thumb_bytes:
         return None
 
-    content_type = "image/png" if ext == "png" else ("image/webp" if ext == "webp" else "image/jpeg")
+    content_type = (
+        "image/png"
+        if ext == "png"
+        else ("image/webp" if ext == "webp" else "image/jpeg")
+    )
     object_path = f"{user_id}/{uuid.uuid4().hex}.{ext}"
 
     try:
