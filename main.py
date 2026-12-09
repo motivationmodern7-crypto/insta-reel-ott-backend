@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -51,16 +52,25 @@ def build_telegram_link(chat_id: str, message_id: int) -> str:
 
 
 def clean_caption_text(raw: str) -> str:
-    # Hashtags aur extra whitespace clean karein
     no_tags = re.sub(r"#\S+", "", raw or "")
-    cleaned = re.sub(r"\s+", " ", no_tags).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", no_tags).strip()
 
 
-def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str]:
+def normalize_username(raw_user: str | None, url: str) -> str:
+    candidate = (raw_user or "").strip().lstrip("@").strip()
+    if candidate:
+        return f"@{candidate}"
+
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() not in {"reel", "reels", "p", "tv", "stories"}:
+        return f"@{parts[0]}"
+    return "@instagram_creator"
+
+
+def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
-        info_template = os.path.join(tmpdir, "reel")
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -92,6 +102,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str]:
         thumb_bytes = None
         thumb_ext = "jpg"
         caption_context = ""
+        raw_username = ""
 
         for fname in os.listdir(tmpdir):
             fpath = os.path.join(tmpdir, fname)
@@ -109,8 +120,15 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str]:
                 try:
                     with open(fpath, "r", encoding="utf-8") as jf:
                         info = json.load(jf)
+                    raw_username = (
+                        info.get("uploader_id")
+                        or info.get("channel_id")
+                        or info.get("uploader")
+                        or info.get("channel")
+                        or ""
+                    )
                     desc = clean_caption_text(info.get("description") or info.get("title") or "")
-                    uploader = (info.get("uploader") or info.get("channel") or "").strip()
+                    uploader = clean_caption_text(info.get("uploader") or "")
                     parts = [p for p in [uploader, desc[:300]] if p]
                     caption_context = " — ".join(parts)
                 except Exception:
@@ -119,7 +137,8 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str]:
         if not video_bytes:
             raise RuntimeError("Downloaded video file not found")
 
-        return video_bytes, thumb_bytes, thumb_ext, caption_context
+        ig_username = normalize_username(raw_username, url)
+        return video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username
 
 
 def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: str) -> str | None:
@@ -162,11 +181,11 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id)
 
 
-def classify_reel(url: str, custom_title: str | None, context_text: str) -> tuple[str, str]:
+def classify_reel(url: str, custom_title: str | None, context_text: str, ig_username: str) -> tuple[str, str]:
     fallback_title = (
         custom_title.strip()
         if custom_title
-        else (context_text[:65].strip() if context_text else "Saved Instagram Reel")
+        else (context_text[:65].strip() if context_text else f"Reel by {ig_username}")
     )
 
     if not genai_client:
@@ -176,6 +195,7 @@ def classify_reel(url: str, custom_title: str | None, context_text: str) -> tupl
         prompt = (
             "Analyze this Instagram Reel details and generate a crisp, engaging OTT title (3 to 6 words, "
             "no hashtags, no generic words like 'Instagram Reel Video') and a single category.\n"
+            f"Creator: {ig_username}\n"
             f"Context: {context_text or 'No caption available'}\n"
             f"URL: {url}\n"
             "Reply ONLY in this exact format:\n"
@@ -213,10 +233,17 @@ def process_reel(payload: ReelRequest):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     try:
-        video_bytes, thumb_bytes, thumb_ext, caption_context = download_reel_media(url)
-        ai_title, category = classify_reel(url, payload.title, caption_context)
+        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
+        ai_title, category = classify_reel(url, payload.title, caption_context, ig_username)
         thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, payload.user_id)
-        telegram_link = send_video_to_telegram(video_bytes, f"{ai_title} | {category}")
+
+        tg_caption = (
+            f"{ai_title}\n"
+            f"Category: {category}\n"
+            f"Creator: {ig_username}\n"
+            f"Instagram: {url}"
+        )
+        telegram_link = send_video_to_telegram(video_bytes, tg_caption)
 
         row = {
             "user_id": payload.user_id,
@@ -224,12 +251,16 @@ def process_reel(payload: ReelRequest):
             "thumbnail_url": thumbnail_url,
             "ai_title": ai_title,
             "category": category,
+            "ig_username": ig_username,
+            "source_url": url,
         }
         res = supabase.table("user_reels").insert(row).execute()
         return {
             "status": "ok",
             "telegram_url": telegram_link,
             "thumbnail_url": thumbnail_url,
+            "ig_username": ig_username,
+            "source_url": url,
             "data": res.data,
         }
     except Exception as e:
