@@ -78,6 +78,10 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
+            "--sleep-interval",
+            "2",
+            "--max-sleep-interval",
+            "5",
             "--write-thumbnail",
             "--write-info-json",
             "--convert-thumbnails",
@@ -336,11 +340,54 @@ def stream_reel(reel_id: str, request: Request):
         reel = rows[0]
         file_id = (reel.get("tg_file_id") or "").strip()
         if not file_id:
-            raise HTTPException(status_code=400, detail="Is reel ka Telegram file_id save nahi hai. Naya reel add karein.")
+            raise HTTPException(
+                status_code=400,
+                detail="Is reel ka Telegram file_id save nahi hai. Naya reel add karein.",
+            )
 
         file_url = get_telegram_file_download_url(file_id)
 
-        def iter_stream():
+        with httpx.Client(timeout=60.0) as client:
+            head_resp = client.head(file_url)
+            total_size = int(head_resp.headers.get("content-length", "0") or "0")
+
+        range_header = request.headers.get("range")
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
+        }
+
+        if range_header and total_size > 0:
+            match = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
+            if match:
+                start = int(match.group(1))
+                end = int(match.group(2)) if match.group(2) else total_size - 1
+                end = min(end, total_size - 1)
+                if start <= end:
+                    chunk_len = end - start + 1
+                    headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+                    headers["Content-Length"] = str(chunk_len)
+
+                    def iter_range():
+                        req_headers = {"Range": f"bytes={start}-{end}"}
+                        with httpx.Client(timeout=120.0) as client:
+                            with client.stream("GET", file_url, headers=req_headers) as upstream:
+                                upstream.raise_for_status()
+                                for chunk in upstream.iter_bytes(chunk_size=65536):
+                                    if chunk:
+                                        yield chunk
+
+                    return StreamingResponse(
+                        iter_range(),
+                        status_code=206,
+                        media_type="video/mp4",
+                        headers=headers,
+                    )
+
+        if total_size > 0:
+            headers["Content-Length"] = str(total_size)
+
+        def iter_full():
             with httpx.Client(timeout=120.0) as client:
                 with client.stream("GET", file_url) as upstream:
                     upstream.raise_for_status()
@@ -348,8 +395,12 @@ def stream_reel(reel_id: str, request: Request):
                         if chunk:
                             yield chunk
 
-        headers = {"Accept-Ranges": "bytes"}
-        return StreamingResponse(iter_stream(), media_type="video/mp4", headers=headers)
+        return StreamingResponse(
+            iter_full(),
+            status_code=200,
+            media_type="video/mp4",
+            headers=headers,
+        )
     except HTTPException:
         raise
     except Exception as e:
