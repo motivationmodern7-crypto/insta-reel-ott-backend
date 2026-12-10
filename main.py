@@ -115,7 +115,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
             "--merge-output-format",
             "mp4",
             "-o",
