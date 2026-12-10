@@ -96,15 +96,50 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
         return f"Inspect error: {exc}"
 
 
+def transcode_to_compatible_mp4(ffmpeg_exe: str, input_path: str, output_path: str) -> bool:
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        input_path,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        output_path,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0:
+            print(f"[FFMPEG TRANSCODE ERR] {(proc.stderr or proc.stdout).strip()}")
+            return False
+        return os.path.isfile(output_path) and os.path.getsize(output_path) > 0
+    except Exception as exc:
+        print(f"[FFMPEG TRANSCODE EXC] {exc}")
+        return False
+
+
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
-        output_template = os.path.join(tmpdir, "reel.%(ext)s")
+        output_template = os.path.join(tmpdir, "raw_reel.%(ext)s")
         ffmpeg_exe = get_ffmpeg_path()
 
         cmd = [
             "yt-dlp",
             "--no-playlist",
-            "--no-warnings",
             "--sleep-interval",
             "2",
             "--max-sleep-interval",
@@ -114,20 +149,13 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "bestvideo+bestaudio/best",
+            "bv*+ba/b",
             "-o",
             output_template,
         ]
 
         if ffmpeg_exe:
-            cmd.extend([
-                "--ffmpeg-location",
-                ffmpeg_exe,
-                "--remux-video",
-                "mp4",
-                "--postprocessor-args",
-                "Merger+ffmpeg:-c:v copy -c:a aac -b:a 128k -movflags +faststart",
-            ])
+            cmd.extend(["--ffmpeg-location", ffmpeg_exe])
 
         if IG_COOKIES_B64:
             cookies_path = os.path.join(tmpdir, "cookies.txt")
@@ -138,9 +166,13 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         cmd.append(url)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.stdout:
+            print(f"[YT-DLP OUT] {proc.stdout[-1500:]}")
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
             raise RuntimeError(f"Reel download error: {err_msg}")
+        elif proc.stderr:
+            print(f"[YT-DLP ERR] {proc.stderr[-1000:]}")
 
         video_bytes = None
         thumb_bytes = None
@@ -149,19 +181,29 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         raw_username = ""
 
         files_in_dir = os.listdir(tmpdir)
-        mp4_files = [f for f in files_in_dir if f.lower().endswith(".mp4")]
-        other_videos = [
+        video_candidates = [
             f for f in files_in_dir
-            if f.lower().endswith((".webm", ".mkv", ".mov")) and not f.lower().endswith(".part")
+            if f.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".m4v"))
+            and not f.lower().endswith(".part")
         ]
-        chosen_video = mp4_files[0] if mp4_files else (other_videos[0] if other_videos else None)
+        # Sabse badi downloaded video file chunein
+        video_candidates.sort(
+            key=lambda name: os.path.getsize(os.path.join(tmpdir, name)),
+            reverse=True,
+        )
 
-        if chosen_video:
-            chosen_path = os.path.join(tmpdir, chosen_video)
-            stream_info = inspect_media_streams(ffmpeg_exe, chosen_path)
-            print(f"[MEDIA STREAMS] {chosen_video}: {stream_info}")
-            with open(chosen_path, "rb") as vf:
-                video_bytes = vf.read()
+        if video_candidates:
+            raw_video_path = os.path.join(tmpdir, video_candidates[0])
+            print(f"[RAW VIDEO] {video_candidates[0]} -> {inspect_media_streams(ffmpeg_exe, raw_video_path)}")
+
+            final_mp4_path = os.path.join(tmpdir, "final_reel.mp4")
+            if ffmpeg_exe and transcode_to_compatible_mp4(ffmpeg_exe, raw_video_path, final_mp4_path):
+                print(f"[FINAL MP4] {inspect_media_streams(ffmpeg_exe, final_mp4_path)}")
+                with open(final_mp4_path, "rb") as vf:
+                    video_bytes = vf.read()
+            else:
+                with open(raw_video_path, "rb") as vf:
+                    video_bytes = vf.read()
 
         for fname in files_in_dir:
             fpath = os.path.join(tmpdir, fname)
