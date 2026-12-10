@@ -79,6 +79,23 @@ def get_ffmpeg_path() -> str | None:
         return None
 
 
+def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
+    if not ffmpeg_exe:
+        return "ffmpeg not available"
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-i", file_path],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        output = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        streams = [line.strip() for line in output.splitlines() if "Stream #" in line]
+        return " | ".join(streams) if streams else "No streams found"
+    except Exception as exc:
+        return f"Inspect error: {exc}"
+
+
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
@@ -98,8 +115,6 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "jpg",
             "-f",
             "bestvideo+bestaudio/best",
-            "--merge-output-format",
-            "mp4",
             "-o",
             output_template,
         ]
@@ -108,8 +123,10 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             cmd.extend([
                 "--ffmpeg-location",
                 ffmpeg_exe,
+                "--remux-video",
+                "mp4",
                 "--postprocessor-args",
-                "ffmpeg:-c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k -movflags +faststart",
+                "Merger+ffmpeg:-c:v copy -c:a aac -b:a 128k -movflags +faststart",
             ])
 
         if IG_COOKIES_B64:
@@ -140,7 +157,10 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         chosen_video = mp4_files[0] if mp4_files else (other_videos[0] if other_videos else None)
 
         if chosen_video:
-            with open(os.path.join(tmpdir, chosen_video), "rb") as vf:
+            chosen_path = os.path.join(tmpdir, chosen_video)
+            stream_info = inspect_media_streams(ffmpeg_exe, chosen_path)
+            print(f"[MEDIA STREAMS] {chosen_video}: {stream_info}")
+            with open(chosen_path, "rb") as vf:
                 video_bytes = vf.read()
 
         for fname in files_in_dir:
