@@ -1,4 +1,5 @@
 import base64
+import gc
 import json
 import os
 import re
@@ -87,7 +88,7 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
             [ffmpeg_exe, "-hide_banner", "-i", file_path],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=15,
         )
         output = (proc.stderr or "") + "\n" + (proc.stdout or "")
         streams = [line.strip() for line in output.splitlines() if "Stream #" in line]
@@ -96,60 +97,27 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
         return f"Inspect error: {exc}"
 
 
-def transcode_to_compatible_mp4(ffmpeg_exe: str, input_path: str, output_path: str) -> bool:
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        input_path,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "24",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-        output_path,
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if proc.returncode != 0:
-            print(f"[FFMPEG TRANSCODE ERR] {(proc.stderr or proc.stdout).strip()}")
-            return False
-        return os.path.isfile(output_path) and os.path.getsize(output_path) > 0
-    except Exception as exc:
-        print(f"[FFMPEG TRANSCODE EXC] {exc}")
-        return False
-
-
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
-        output_template = os.path.join(tmpdir, "raw_reel.%(ext)s")
+        output_template = os.path.join(tmpdir, "reel.%(ext)s")
         ffmpeg_exe = get_ffmpeg_path()
 
         cmd = [
             "yt-dlp",
             "--no-playlist",
+            "--no-warnings",
             "--sleep-interval",
-            "2",
+            "1",
             "--max-sleep-interval",
-            "5",
+            "3",
             "--write-thumbnail",
             "--write-info-json",
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "bv*+ba/b",
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+            "--merge-output-format",
+            "mp4",
             "-o",
             output_template,
         ]
@@ -165,14 +133,10 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
 
         cmd.append(url)
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if proc.stdout:
-            print(f"[YT-DLP OUT] {proc.stdout[-1500:]}")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
             raise RuntimeError(f"Reel download error: {err_msg}")
-        elif proc.stderr:
-            print(f"[YT-DLP ERR] {proc.stderr[-1000:]}")
 
         video_bytes = None
         thumb_bytes = None
@@ -186,24 +150,16 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             if f.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".m4v"))
             and not f.lower().endswith(".part")
         ]
-        # Sabse badi downloaded video file chunein
         video_candidates.sort(
             key=lambda name: os.path.getsize(os.path.join(tmpdir, name)),
             reverse=True,
         )
 
         if video_candidates:
-            raw_video_path = os.path.join(tmpdir, video_candidates[0])
-            print(f"[RAW VIDEO] {video_candidates[0]} -> {inspect_media_streams(ffmpeg_exe, raw_video_path)}")
-
-            final_mp4_path = os.path.join(tmpdir, "final_reel.mp4")
-            if ffmpeg_exe and transcode_to_compatible_mp4(ffmpeg_exe, raw_video_path, final_mp4_path):
-                print(f"[FINAL MP4] {inspect_media_streams(ffmpeg_exe, final_mp4_path)}")
-                with open(final_mp4_path, "rb") as vf:
-                    video_bytes = vf.read()
-            else:
-                with open(raw_video_path, "rb") as vf:
-                    video_bytes = vf.read()
+            chosen_path = os.path.join(tmpdir, video_candidates[0])
+            print(f"[MEDIA STREAMS] {video_candidates[0]}: {inspect_media_streams(ffmpeg_exe, chosen_path)}")
+            with open(chosen_path, "rb") as vf:
+                video_bytes = vf.read()
 
         for fname in files_in_dir:
             fpath = os.path.join(tmpdir, fname)
@@ -436,6 +392,8 @@ def process_reel(payload: ReelRequest):
             f"Instagram: {url}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
+        del video_bytes, thumb_bytes
+        gc.collect()
 
         row = {
             "user_id": payload.user_id,
