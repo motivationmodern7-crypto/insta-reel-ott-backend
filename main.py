@@ -8,8 +8,9 @@ import uuid
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from google import genai
 from pydantic import BaseModel
 from supabase import create_client
@@ -181,7 +182,7 @@ def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: s
         return None
 
 
-def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
+def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str | None]:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID")
 
@@ -199,8 +200,11 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> str:
     if not resp.is_success or not payload.get("ok"):
         raise RuntimeError(f"Telegram upload failed: {payload}")
 
-    message_id = payload["result"]["message_id"]
-    return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id)
+    result = payload.get("result") or {}
+    message_id = result["message_id"]
+    video_obj = result.get("video") or result.get("animation") or result.get("document") or {}
+    file_id = video_obj.get("file_id")
+    return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id), file_id
 
 
 def classify_reel(url: str, custom_title: str | None, context_text: str, ig_username: str) -> tuple[str, str]:
@@ -243,6 +247,36 @@ def classify_reel(url: str, custom_title: str | None, context_text: str, ig_user
         return fallback_title[:80], "Entertainment"
 
 
+def delete_telegram_message_if_possible(video_url: str | None) -> None:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID or not video_url:
+        return
+    match = re.search(r"https?://t\.me/(?:c/\d+|[^/]+)/(\d+)", video_url.strip())
+    if not match:
+        return
+    message_id = int(match.group(1))
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMessage"
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            client.post(api_url, json={"chat_id": TELEGRAM_CHANNEL_ID, "message_id": message_id})
+    except Exception:
+        pass
+
+
+def get_telegram_file_download_url(file_id: str) -> str:
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile"
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(api_url, params={"file_id": file_id})
+        payload = resp.json()
+    if not resp.is_success or not payload.get("ok"):
+        raise RuntimeError(f"Telegram getFile failed: {payload}")
+    file_path = (payload.get("result") or {}).get("file_path")
+    if not file_path:
+        raise RuntimeError("Telegram file_path missing")
+    return f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+
+
 @app.get("/")
 def health():
     return {"status": "ok"}
@@ -265,11 +299,12 @@ def process_reel(payload: ReelRequest):
             f"Creator: {ig_username}\n"
             f"Instagram: {url}"
         )
-        telegram_link = send_video_to_telegram(video_bytes, tg_caption)
+        telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
 
         row = {
             "user_id": payload.user_id,
             "video_url": telegram_link,
+            "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
             "ai_title": ai_title,
             "category": category,
@@ -280,6 +315,7 @@ def process_reel(payload: ReelRequest):
         return {
             "status": "ok",
             "telegram_url": telegram_link,
+            "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
             "ig_username": ig_username,
             "source_url": url,
@@ -287,3 +323,59 @@ def process_reel(payload: ReelRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
+
+
+@app.get("/api/reels/{reel_id}/stream")
+def stream_reel(reel_id: str, request: Request):
+    try:
+        res = supabase.table("user_reels").select("*").eq("id", reel_id).execute()
+        rows = res.data or []
+        if not rows:
+            raise HTTPException(status_code=404, detail="Reel not found")
+
+        reel = rows[0]
+        file_id = (reel.get("tg_file_id") or "").strip()
+        if not file_id:
+            raise HTTPException(status_code=400, detail="Is reel ka Telegram file_id save nahi hai. Naya reel add karein.")
+
+        file_url = get_telegram_file_download_url(file_id)
+
+        def iter_stream():
+            with httpx.Client(timeout=120.0) as client:
+                with client.stream("GET", file_url) as upstream:
+                    upstream.raise_for_status()
+                    for chunk in upstream.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            yield chunk
+
+        headers = {"Accept-Ranges": "bytes"}
+        return StreamingResponse(iter_stream(), media_type="video/mp4", headers=headers)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Stream error: {str(e)}")
+
+
+@app.delete("/api/reels/{reel_id}")
+def delete_reel(reel_id: str, user_id: str):
+    try:
+        existing = (
+            supabase.table("user_reels")
+            .select("*")
+            .eq("id", reel_id)
+            .eq("user_id", user_id)
+            .execute()
+        )
+        rows = existing.data or []
+        if not rows:
+            raise HTTPException(status_code=404, detail="Reel not found")
+
+        reel_row = rows[0]
+        delete_telegram_message_if_possible(reel_row.get("video_url"))
+
+        supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", user_id).execute()
+        return {"status": "ok", "deleted_id": reel_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
