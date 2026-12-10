@@ -71,9 +71,19 @@ def normalize_username(raw_user: str | None, url: str) -> str:
     return "@instagram_creator"
 
 
+def get_ffmpeg_path() -> str | None:
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
+        ffmpeg_exe = get_ffmpeg_path()
+
         cmd = [
             "yt-dlp",
             "--no-playlist",
@@ -87,12 +97,20 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*+ba/best",
+            "bestvideo+bestaudio/best",
             "--merge-output-format",
             "mp4",
             "-o",
             output_template,
         ]
+
+        if ffmpeg_exe:
+            cmd.extend([
+                "--ffmpeg-location",
+                ffmpeg_exe,
+                "--postprocessor-args",
+                "ffmpeg:-c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k -movflags +faststart",
+            ])
 
         if IG_COOKIES_B64:
             cookies_path = os.path.join(tmpdir, "cookies.txt")
@@ -102,7 +120,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
 
         cmd.append(url)
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
             raise RuntimeError(f"Reel download error: {err_msg}")
@@ -113,15 +131,24 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         caption_context = ""
         raw_username = ""
 
-        for fname in os.listdir(tmpdir):
+        files_in_dir = os.listdir(tmpdir)
+        mp4_files = [f for f in files_in_dir if f.lower().endswith(".mp4")]
+        other_videos = [
+            f for f in files_in_dir
+            if f.lower().endswith((".webm", ".mkv", ".mov")) and not f.lower().endswith(".part")
+        ]
+        chosen_video = mp4_files[0] if mp4_files else (other_videos[0] if other_videos else None)
+
+        if chosen_video:
+            with open(os.path.join(tmpdir, chosen_video), "rb") as vf:
+                video_bytes = vf.read()
+
+        for fname in files_in_dir:
             fpath = os.path.join(tmpdir, fname)
             if not os.path.isfile(fpath):
                 continue
             lower = fname.lower()
-            if lower.endswith((".mp4", ".webm", ".mkv", ".mov")) and video_bytes is None:
-                with open(fpath, "rb") as vf:
-                    video_bytes = vf.read()
-            elif lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
+            if lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
                 thumb_ext = (
                     "png"
                     if lower.endswith(".png")
@@ -197,6 +224,7 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str |
     data = {
         "chat_id": TELEGRAM_CHANNEL_ID,
         "caption": caption[:1024],
+        "supports_streaming": "true",
     }
 
     with httpx.Client(timeout=120.0) as client:
