@@ -42,6 +42,11 @@ class ReelRequest(BaseModel):
     category: str | None = None
 
 
+class CategoryUpdateRequest(BaseModel):
+    category: str
+    user_id: str | None = None
+
+
 def build_telegram_link(chat_id: str, message_id: int) -> str:
     chat_str = str(chat_id).strip()
     if chat_str.startswith("-100"):
@@ -257,6 +262,13 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str |
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id), file_id
 
 
+def normalize_category_label(raw_cat: str | None, fallback: str = "General") -> str:
+    cleaned = re.sub(r"\s+", " ", (raw_cat or "").strip())
+    if not cleaned:
+        return fallback
+    return (cleaned[0].upper() + cleaned[1:])[:40]
+
+
 def build_manual_title_and_category(
     custom_title: str | None,
     custom_category: str | None,
@@ -267,9 +279,8 @@ def build_manual_title_and_category(
     if not clean_title:
         clean_title = context_text[:65].strip() if context_text else f"Reel by {ig_username}"
 
-    raw_cat = re.sub(r"\s+", " ", (custom_category or "").strip())
-    clean_cat = raw_cat.title() if raw_cat else "General"
-    return clean_title[:80], clean_cat[:40]
+    clean_cat = normalize_category_label(custom_category, "General")
+    return clean_title[:80], clean_cat
 
 
 def delete_telegram_message_if_possible(video_url: str | None) -> None:
@@ -395,6 +406,37 @@ def process_reel(payload: ReelRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
+
+
+@app.patch("/api/reels/{reel_id}/category")
+def update_reel_category(reel_id: str, payload: CategoryUpdateRequest):
+    new_category = normalize_category_label(payload.category, "")
+    if not new_category:
+        raise HTTPException(status_code=400, detail="Category cannot be empty")
+
+    try:
+        query = supabase.table("user_reels").select("*").eq("id", reel_id)
+        if payload.user_id and payload.user_id != "default-user":
+            query = query.eq("user_id", payload.user_id)
+        existing = query.execute().data or []
+        if not existing:
+            raise HTTPException(status_code=404, detail="Reel not found")
+
+        update_query = supabase.table("user_reels").update({"category": new_category}).eq("id", reel_id)
+        if payload.user_id and payload.user_id != "default-user":
+            update_query = update_query.eq("user_id", payload.user_id)
+        updated = update_query.execute().data or []
+
+        return {
+            "status": "ok",
+            "id": reel_id,
+            "category": new_category,
+            "data": updated,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Category update failed: {str(e)}")
 
 
 @app.get("/api/reels/{reel_id}/stream")
