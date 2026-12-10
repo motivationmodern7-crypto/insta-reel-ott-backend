@@ -1,7 +1,8 @@
 fastapi
 uvicorn
-supabase
 httpx
+pydantic
+supabase
 google-genai
 yt-dlp
-pydantic
+imageio-ffmpeg
