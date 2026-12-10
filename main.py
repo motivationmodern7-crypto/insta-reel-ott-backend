@@ -281,6 +281,46 @@ def get_telegram_file_download_url(file_id: str) -> str:
     return f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
 
 
+def _probe_file_size(file_url: str) -> int:
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            head_resp = client.head(file_url)
+            if head_resp.is_success:
+                cl = head_resp.headers.get("content-length")
+                if cl and cl.isdigit() and int(cl) > 0:
+                    return int(cl)
+    except Exception:
+        pass
+
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            with client.stream("GET", file_url, headers={"Range": "bytes=0-0"}) as r:
+                if r.status_code in (200, 206):
+                    cr = r.headers.get("content-range", "")
+                    m = re.search(r"/(\d+)$", cr.strip())
+                    if m:
+                        return int(m.group(1))
+                    cl = r.headers.get("content-length")
+                    if r.status_code == 200 and cl and cl.isdigit() and int(cl) > 0:
+                        return int(cl)
+    except Exception:
+        pass
+
+    return 0
+
+
+def _stream_upstream_bytes(file_url: str, req_headers: dict[str, str] | None = None):
+    client = httpx.Client(timeout=120.0, follow_redirects=True)
+    try:
+        with client.stream("GET", file_url, headers=req_headers or {}) as upstream:
+            upstream.raise_for_status()
+            for chunk in upstream.iter_bytes(chunk_size=32768):
+                if chunk:
+                    yield chunk
+    finally:
+        client.close()
+
+
 @app.get("/")
 def health():
     return {"status": "ok"}
@@ -346,12 +386,9 @@ def stream_reel(reel_id: str, request: Request):
             )
 
         file_url = get_telegram_file_download_url(file_id)
-
-        with httpx.Client(timeout=60.0) as client:
-            head_resp = client.head(file_url)
-            total_size = int(head_resp.headers.get("content-length", "0") or "0")
-
+        total_size = _probe_file_size(file_url)
         range_header = request.headers.get("range")
+
         headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "no-cache",
@@ -367,18 +404,8 @@ def stream_reel(reel_id: str, request: Request):
                     chunk_len = end - start + 1
                     headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
                     headers["Content-Length"] = str(chunk_len)
-
-                    def iter_range():
-                        req_headers = {"Range": f"bytes={start}-{end}"}
-                        with httpx.Client(timeout=120.0) as client:
-                            with client.stream("GET", file_url, headers=req_headers) as upstream:
-                                upstream.raise_for_status()
-                                for chunk in upstream.iter_bytes(chunk_size=65536):
-                                    if chunk:
-                                        yield chunk
-
                     return StreamingResponse(
-                        iter_range(),
+                        _stream_upstream_bytes(file_url, {"Range": f"bytes={start}-{end}"}),
                         status_code=206,
                         media_type="video/mp4",
                         headers=headers,
@@ -387,16 +414,8 @@ def stream_reel(reel_id: str, request: Request):
         if total_size > 0:
             headers["Content-Length"] = str(total_size)
 
-        def iter_full():
-            with httpx.Client(timeout=120.0) as client:
-                with client.stream("GET", file_url) as upstream:
-                    upstream.raise_for_status()
-                    for chunk in upstream.iter_bytes(chunk_size=65536):
-                        if chunk:
-                            yield chunk
-
         return StreamingResponse(
-            iter_full(),
+            _stream_upstream_bytes(file_url),
             status_code=200,
             media_type="video/mp4",
             headers=headers,
