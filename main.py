@@ -12,8 +12,6 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from google import genai
-from google.genai import types
 from pydantic import BaseModel
 from supabase import create_client
 
@@ -29,38 +27,19 @@ app.add_middleware(
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_SERVICE_KEY"]
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-
-ALLOWED_CATEGORIES = {
-    "Bikini",
-    "Entertainment",
-    "Lifestyle",
-    "Motivation",
-    "Fitness",
-    "Comedy",
-    "Tech",
-    "Education",
-    "Travel",
-    "Other",
-}
 
 
 class ReelRequest(BaseModel):
     url: str
     user_id: str
     title: str | None = None
-
-
-class ReclassifyRequest(BaseModel):
-    user_id: str | None = None
-    limit: int = 100
+    category: str | None = None
 
 
 def build_telegram_link(chat_id: str, message_id: int) -> str:
@@ -278,88 +257,19 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str |
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id), file_id
 
 
-def normalize_category(raw_cat: str) -> str:
-    cleaned = (raw_cat or "").strip().strip('"').strip("'").title()
-    if cleaned in ALLOWED_CATEGORIES:
-        return cleaned
-    lower = cleaned.lower()
-    if "bikini" in lower or "swimwear" in lower or "swimsuit" in lower:
-        return "Bikini"
-    return "Entertainment"
-
-
-def classify_reel(
-    url: str,
+def build_manual_title_and_category(
     custom_title: str | None,
+    custom_category: str | None,
     context_text: str,
     ig_username: str,
-    thumb_bytes: bytes | None = None,
-    thumb_ext: str = "jpg",
 ) -> tuple[str, str]:
-    fallback_title = (
-        custom_title.strip()
-        if custom_title
-        else (context_text[:65].strip() if context_text else f"Reel by {ig_username}")
-    )
+    clean_title = (custom_title or "").strip()
+    if not clean_title:
+        clean_title = context_text[:65].strip() if context_text else f"Reel by {ig_username}"
 
-    if not genai_client:
-        return fallback_title[:80], "Entertainment"
-
-    try:
-        prompt = (
-            "Analyze this Instagram Reel thumbnail and details to generate a crisp, engaging OTT title "
-            "(3 to 6 words, no hashtags, no generic words like 'Instagram Reel Video') and a single category.\n"
-            "Rule: If a person is wearing a bikini or swimwear in the thumbnail/context, set CATEGORY to Bikini.\n"
-            f"Creator: {ig_username}\n"
-            f"Context: {context_text or 'No caption available'}\n"
-            f"URL: {url}\n"
-            "Reply ONLY in this exact format:\n"
-            "TITLE: <3-6 word catchy title>\n"
-            "CATEGORY: <Bikini | Entertainment | Lifestyle | Motivation | Fitness | Comedy | Tech | Education | Travel | Other>"
-        )
-
-        contents: list = []
-        if thumb_bytes:
-            mime_type = (
-                "image/png"
-                if thumb_ext == "png"
-                else ("image/webp" if thumb_ext == "webp" else "image/jpeg")
-            )
-            contents.append(types.Part.from_bytes(data=thumb_bytes, mime_type=mime_type))
-        contents.append(prompt)
-
-        resp = genai_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=contents,
-        )
-        text = (resp.text or "").strip()
-        title_match = re.search(r"TITLE:\s*(.+)", text, re.IGNORECASE)
-        cat_match = re.search(r"CATEGORY:\s*(.+)", text, re.IGNORECASE)
-
-        ai_title = (
-            custom_title.strip()
-            if custom_title
-            else (title_match.group(1).strip().strip('"').strip("'") if title_match else fallback_title)
-        )
-        category = normalize_category(cat_match.group(1) if cat_match else "Entertainment")
-        return ai_title[:80], category[:40]
-    except Exception:
-        return fallback_title[:80], "Entertainment"
-
-
-def _fetch_thumbnail_bytes(thumb_url: str | None) -> tuple[bytes | None, str]:
-    if not thumb_url or not thumb_url.startswith(("http://", "https://")):
-        return None, "jpg"
-    try:
-        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-            resp = client.get(thumb_url)
-            if resp.is_success and resp.content:
-                ct = (resp.headers.get("content-type") or "").lower()
-                ext = "png" if "png" in ct else ("webp" if "webp" in ct else "jpg")
-                return resp.content, ext
-    except Exception:
-        pass
-    return None, "jpg"
+    raw_cat = re.sub(r"\s+", " ", (custom_category or "").strip())
+    clean_cat = raw_cat.title() if raw_cat else "General"
+    return clean_title[:80], clean_cat[:40]
 
 
 def delete_telegram_message_if_possible(video_url: str | None) -> None:
@@ -445,18 +355,16 @@ def process_reel(payload: ReelRequest):
 
     try:
         video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
-        ai_title, category = classify_reel(
-            url,
-            payload.title,
-            caption_context,
-            ig_username,
-            thumb_bytes=thumb_bytes,
-            thumb_ext=thumb_ext,
+        reel_title, category = build_manual_title_and_category(
+            custom_title=payload.title,
+            custom_category=payload.category,
+            context_text=caption_context,
+            ig_username=ig_username,
         )
         thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, payload.user_id)
 
         tg_caption = (
-            f"{ai_title}\n"
+            f"{reel_title}\n"
             f"Category: {category}\n"
             f"Creator: {ig_username}\n"
             f"Instagram: {url}"
@@ -470,7 +378,7 @@ def process_reel(payload: ReelRequest):
             "video_url": telegram_link,
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
-            "ai_title": ai_title,
+            "ai_title": reel_title,
             "category": category,
             "ig_username": ig_username,
             "source_url": url,
@@ -487,57 +395,6 @@ def process_reel(payload: ReelRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
-
-
-@app.post("/api/reels/reclassify")
-def reclassify_existing_reels(payload: ReclassifyRequest):
-    try:
-        query = supabase.table("user_reels").select("*")
-        if payload.user_id:
-            query = query.eq("user_id", payload.user_id)
-        rows = query.limit(max(1, min(payload.limit, 500))).execute().data or []
-
-        updated_ids: list[str] = []
-        bikini_ids: list[str] = []
-
-        for reel in rows:
-            reel_id = reel.get("id")
-            if not reel_id:
-                continue
-
-            current_cat = (reel.get("category") or "").strip()
-            title = (reel.get("ai_title") or "").strip()
-            ig_user = (reel.get("ig_username") or "@instagram_creator").strip()
-            src_url = (reel.get("source_url") or reel.get("video_url") or "").strip()
-            thumb_bytes, thumb_ext = _fetch_thumbnail_bytes(reel.get("thumbnail_url"))
-
-            _, new_cat = classify_reel(
-                url=src_url,
-                custom_title=title,
-                context_text=f"{title} ({current_cat})",
-                ig_username=ig_user,
-                thumb_bytes=thumb_bytes,
-                thumb_ext=thumb_ext,
-            )
-            del thumb_bytes
-
-            if new_cat == "Bikini" and current_cat != "Bikini":
-                supabase.table("user_reels").update({"category": "Bikini"}).eq("id", reel_id).execute()
-                updated_ids.append(str(reel_id))
-                bikini_ids.append(str(reel_id))
-            elif new_cat == "Bikini":
-                bikini_ids.append(str(reel_id))
-
-        gc.collect()
-        return {
-            "status": "ok",
-            "scanned": len(rows),
-            "updated_to_bikini_count": len(updated_ids),
-            "updated_ids": updated_ids,
-            "total_bikini_matched": len(bikini_ids),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Reclassify failed: {str(e)}")
 
 
 @app.get("/api/reels/{reel_id}/stream")
