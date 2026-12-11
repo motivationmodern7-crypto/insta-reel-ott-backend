@@ -540,14 +540,3 @@ def delete_reel(reel_id: str, user_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
 ```[cite: 6]
-
-### Kya Add/Update Hua Hai?
-* **`resolve_user_uuid()`:** Agar request mein `user_id` empty ya invalid UUID aata hai, toh automatically `b2e9e0d1-760b-4e83-a617-72e5777eb626` (`DEFAULT_USER_UUID`) use hoga — `22P02` error nahi aayega.
-* **Safe `IG_COOKIES_B64` Decode:** Render environment mein `IG_COOKIES_B64` set hone par `cookies.txt` banakar `yt-dlp` ko pass karta hai, aur decode error aane par crash karne ke bajaye log print karke proceed karta hai[cite: 6].
-
-supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", resolved_uid).execute()
-        return {"status": "ok", "deleted_id": reel_id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
