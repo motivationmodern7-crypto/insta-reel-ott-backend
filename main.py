@@ -60,6 +60,16 @@ def resolve_user_uuid(raw_user_id: str | None) -> str:
     return DEFAULT_USER_UUID
 
 
+def canonicalize_ig_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url.strip())
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
+        kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
+        code = parts[1].strip()
+        return f"https://www.instagram.com/{kind}/{code}/"
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
+
+
 def build_telegram_link(chat_id: str, message_id: int) -> str:
     chat_str = str(chat_id).strip()
     if chat_str.startswith("-100"):
@@ -382,8 +392,28 @@ def process_reel(payload: ReelRequest):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     user_uuid = resolve_user_uuid(payload.user_id)
+    canonical_url = canonicalize_ig_url(url)
 
     try:
+        existing_dupe = (
+            supabase.table("user_reels")
+            .select("id, ai_title, category, video_url, thumbnail_url, source_url")
+            .eq("user_id", user_uuid)
+            .in_("source_url", [url, canonical_url])
+            .limit(1)
+            .execute()
+        )
+        if existing_dupe.data:
+            existing_row = existing_dupe.data[0]
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "duplicate_reel",
+                    "message": f"Yeh reel pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "existing": existing_row,
+                },
+            )
+
         video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
         reel_title, category = build_manual_title_and_category(
             custom_title=payload.title,
@@ -397,7 +427,7 @@ def process_reel(payload: ReelRequest):
             f"{reel_title}\n"
             f"Category: {category}\n"
             f"Creator: {ig_username}\n"
-            f"Instagram: {url}"
+            f"Instagram: {canonical_url}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
         del video_bytes, thumb_bytes
@@ -411,7 +441,7 @@ def process_reel(payload: ReelRequest):
             "ai_title": reel_title,
             "category": category,
             "ig_username": ig_username,
-            "source_url": url,
+            "source_url": canonical_url,
         }
         res = supabase.table("user_reels").insert(row).execute()
         return {
@@ -420,9 +450,11 @@ def process_reel(payload: ReelRequest):
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
             "ig_username": ig_username,
-            "source_url": url,
+            "source_url": canonical_url,
             "data": res.data,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
 
