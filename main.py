@@ -2,12 +2,13 @@ import os
 import re
 import json
 from typing import List, Optional
-from fastapi import FastAPI
+from urllib.parse import unquote, parse_qs, urlparse
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 
-app = FastAPI(title="REELFLIX Auto-Import Pool API")
+app = FastAPI(title="REELFLIX Zero-Link Auto-Discovery API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,22 +17,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Default discovery pool (aap UI ke "Pool" modal se ya yahan directly entries add kar sakte hain)
-DEFAULT_REEL_POOL = [
-    {
-        "url": "https://www.instagram.com/reel/SAMPLE_BIKINI_1/",
-        "title": "Beachside Bikini Lookbook",
-        "caption": "bikini swimwear beach resort summer model",
-        "creator": "@beach_vibes",
-    },
-    {
-        "url": "https://www.instagram.com/reel/SAMPLE_SAREE_1/",
-        "title": "Traditional Banarasi Saree Drape",
-        "caption": "saree sari ethnic bridal traditional look",
-        "creator": "@ethnic_muse",
-    },
-]
 
 
 class PoolReelItem(BaseModel):
@@ -61,20 +46,109 @@ def extract_shortcode(raw_url: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+def build_category_queries(category: str) -> List[str]:
+    cat = (category or "General").strip().lower()
+    query_map = {
+        "bikini": [
+            'site:instagram.com/reel "bikini" model',
+            'site:instagram.com/reel "swimwear" beach model',
+        ],
+        "saree": [
+            'site:instagram.com/reel "saree" look',
+            'site:instagram.com/reel "saree" ethnic fashion',
+        ],
+        "romance": [
+            'site:instagram.com/reel "romance" couple love',
+            'site:instagram.com/reel "romantic" reel',
+        ],
+    }
+    return query_map.get(cat, [f'site:instagram.com/reel "{category}"'])
+
+
+async def discover_instagram_reels_from_web(category: str, max_results: int = 25) -> List[dict]:
+    """
+    Bina kisi manual link ke public search index se real instagram.com/reel/... URLs discover karta hai.
+    """
+    queries = build_category_queries(category)
+    discovered = []
+    seen_codes = set()
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+        for q in queries:
+            if len(discovered) >= max_results:
+                break
+            try:
+                resp = await client.post("https://html.duckduckgo.com/html/", data={"q": q})
+                if resp.status_code != 200:
+                    continue
+                html = resp.text
+
+                # Extract result anchors & titles
+                links = re.findall(
+                    r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                    html,
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+                for raw_href, raw_title in links:
+                    actual_url = raw_href
+                    if "uddg=" in raw_href:
+                        qs = parse_qs(urlparse(raw_href).query)
+                        actual_url = unquote(qs.get("uddg", [raw_href])[0])
+
+                    code_match = re.search(
+                        r"https?://(?:www\.)?instagram\.com/(?:reel|reels)/([A-Za-z0-9_-]+)",
+                        actual_url,
+                        flags=re.IGNORECASE,
+                    )
+                    if not code_match:
+                        continue
+
+                    code = code_match.group(1)
+                    if code.lower() in seen_codes:
+                        continue
+                    seen_codes.add(code.lower())
+
+                    clean_title = re.sub(r"<[^>]+>", "", raw_title).strip()
+                    clean_title = re.sub(r"\s+", " ", clean_title)
+                    clean_url = f"https://www.instagram.com/reel/{code}/"
+
+                    discovered.append(
+                        {
+                            "url": clean_url,
+                            "title": clean_title[:120],
+                            "caption": clean_title,
+                            "creator": "",
+                        }
+                    )
+                    if len(discovered) >= max_results:
+                        break
+            except Exception:
+                continue
+
+    return discovered
+
+
 def keyword_category_score(category: str, item: dict) -> float:
-    text = f"{item.get('title', '')} {item.get('caption', '')} {item.get('creator', '')} {item.get('url', '')}".lower()
+    text = f"{item.get('title', '')} {item.get('caption', '')} {item.get('creator', '')}".lower()
     cat = (category or "").strip().lower()
 
     presets = {
-        "bikini": ["bikini", "swimwear", "beach", "pool", "resort", "sunbathing", "model"],
-        "saree": ["saree", "sari", "ethnic", "traditional", "drape", "silk", "bridal", "lehenga"],
-        "romance": ["romance", "romantic", "couple", "love", "date", "aesthetic", "mood"],
-        "general": ["reel", "trending", "viral", "style", "look", "fashion", "lifestyle"],
+        "bikini": ["bikini", "swimwear", "beach", "pool", "resort", "model"],
+        "saree": ["saree", "sari", "ethnic", "traditional", "drape", "silk", "bridal"],
+        "romance": ["romance", "romantic", "couple", "love", "date", "aesthetic"],
+        "general": ["reel", "trending", "viral", "style", "look", "fashion"],
     }
 
     keywords = presets.get(cat, [cat])
     hits = sum(1 for kw in keywords if kw in text)
-    return min(1.0, round(0.2 + hits * 0.25, 2))
+    return min(1.0, round(0.35 + hits * 0.2, 2))
 
 
 async def ai_score_candidates(category: str, candidates: List[dict]) -> List[dict]:
@@ -86,9 +160,9 @@ async def ai_score_candidates(category: str, candidates: List[dict]) -> List[dic
 
     prompt = (
         f"Target category: '{category}'.\n"
-        "Score each reel candidate from 0.0 to 1.0 on how accurately it matches the target category "
-        "based on its title, caption, creator, and URL. Return ONLY valid JSON array of numbers "
-        "in the exact same order, e.g. [0.9, 0.1, 0.75].\n\n"
+        "Score each discovered Instagram reel candidate from 0.0 to 1.0 on how accurately "
+        "it matches the target category based on its title/caption. Return ONLY a JSON array of numbers "
+        "in the exact same order, e.g. [0.9, 0.2, 0.85].\n\n"
         f"Candidates: {json.dumps(candidates, ensure_ascii=False)}"
     )
 
@@ -134,7 +208,7 @@ async def health():
 
 
 @app.post("/api/reels/auto-import-pool")
-async def auto_import_from_pool(req: AutoImportPoolRequest):
+async def auto_import_zero_link(req: AutoImportPoolRequest):
     target_count = max(1, min(req.count, 10))
 
     seen_norm = set()
@@ -147,16 +221,21 @@ async def auto_import_from_pool(req: AutoImportPoolRequest):
         if code:
             seen_codes.add(code)
 
-    raw_pool = (
-        [item.model_dump() for item in req.pool]
-        if req.pool is not None
-        else DEFAULT_REEL_POOL
-    )
+    # Agar user ne manual pool diya hai toh use lein, warna live web discovery chalayein
+    if req.pool and len(req.pool) > 0:
+        raw_candidates = [item.model_dump() for item in req.pool]
+    else:
+        raw_candidates = await discover_instagram_reels_from_web(req.category, max_results=30)
+
+    if not raw_candidates:
+        raise HTTPException(
+            status_code=502,
+            detail="Live search se abhi koi public reel link nahi mil paya (rate-limit). Thodi der baad try karein.",
+        )
 
     unseen = []
     skipped_duplicates = []
-
-    for item in raw_pool:
+    for item in raw_candidates:
         url = (item.get("url") or "").strip()
         if not url:
             continue
@@ -174,7 +253,6 @@ async def auto_import_from_pool(req: AutoImportPoolRequest):
         unseen.append(item)
 
     scored = await ai_score_candidates(req.category, unseen)
-
     accurate_sorted = sorted(scored, key=lambda x: x.get("score", 0.0), reverse=True)
     selected = [x for x in accurate_sorted if x.get("score", 0.0) >= 0.45][:target_count]
 
