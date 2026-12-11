@@ -31,13 +31,16 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
+DEFAULT_USER_UUID = os.environ.get(
+    "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
+).strip()
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 class ReelRequest(BaseModel):
     url: str
-    user_id: str
+    user_id: str | None = None
     title: str | None = None
     category: str | None = None
 
@@ -45,6 +48,16 @@ class ReelRequest(BaseModel):
 class CategoryUpdateRequest(BaseModel):
     category: str
     user_id: str | None = None
+
+
+def resolve_user_uuid(raw_user_id: str | None) -> str:
+    candidate = (raw_user_id or "").strip()
+    if candidate:
+        try:
+            return str(uuid.UUID(candidate))
+        except ValueError:
+            pass
+    return DEFAULT_USER_UUID
 
 
 def build_telegram_link(chat_id: str, message_id: int) -> str:
@@ -129,10 +142,14 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             cmd.extend(["--ffmpeg-location", ffmpeg_exe])
 
         if IG_COOKIES_B64:
-            cookies_path = os.path.join(tmpdir, "cookies.txt")
-            with open(cookies_path, "wb") as cf:
-                cf.write(base64.b64decode(IG_COOKIES_B64))
-            cmd.extend(["--cookies", cookies_path])
+            try:
+                cookie_bytes = base64.b64decode(IG_COOKIES_B64)
+                cookies_path = os.path.join(tmpdir, "cookies.txt")
+                with open(cookies_path, "wb") as cf:
+                    cf.write(cookie_bytes)
+                cmd.extend(["--cookies", cookies_path])
+            except Exception as exc:
+                print(f"[COOKIES WARNING] Failed to decode IG_COOKIES_B64: {exc}")
 
         cmd.append(url)
 
@@ -364,6 +381,8 @@ def process_reel(payload: ReelRequest):
     if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
+    user_uuid = resolve_user_uuid(payload.user_id)
+
     try:
         video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
         reel_title, category = build_manual_title_and_category(
@@ -372,7 +391,7 @@ def process_reel(payload: ReelRequest):
             context_text=caption_context,
             ig_username=ig_username,
         )
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, payload.user_id)
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
 
         tg_caption = (
             f"{reel_title}\n"
@@ -385,7 +404,7 @@ def process_reel(payload: ReelRequest):
         gc.collect()
 
         row = {
-            "user_id": payload.user_id,
+            "user_id": user_uuid,
             "video_url": telegram_link,
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
@@ -417,14 +436,14 @@ def update_reel_category(reel_id: str, payload: CategoryUpdateRequest):
     try:
         query = supabase.table("user_reels").select("*").eq("id", reel_id)
         if payload.user_id and payload.user_id != "default-user":
-            query = query.eq("user_id", payload.user_id)
+            query = query.eq("user_id", resolve_user_uuid(payload.user_id))
         existing = query.execute().data or []
         if not existing:
             raise HTTPException(status_code=404, detail="Reel not found")
 
         update_query = supabase.table("user_reels").update({"category": new_category}).eq("id", reel_id)
         if payload.user_id and payload.user_id != "default-user":
-            update_query = update_query.eq("user_id", payload.user_id)
+            update_query = update_query.eq("user_id", resolve_user_uuid(payload.user_id))
         updated = update_query.execute().data or []
 
         return {
@@ -498,12 +517,13 @@ def stream_reel(reel_id: str, request: Request):
 
 @app.delete("/api/reels/{reel_id}")
 def delete_reel(reel_id: str, user_id: str):
+    resolved_uid = resolve_user_uuid(user_id)
     try:
         existing = (
             supabase.table("user_reels")
             .select("*")
             .eq("id", reel_id)
-            .eq("user_id", user_id)
+            .eq("user_id", resolved_uid)
             .execute()
         )
         rows = existing.data or []
@@ -513,9 +533,14 @@ def delete_reel(reel_id: str, user_id: str):
         reel_row = rows[0]
         delete_telegram_message_if_possible(reel_row.get("video_url"))
 
-        supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", user_id).execute()
+        supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", resolved_uid).execute()
         return {"status": "ok", "deleted_id": reel_id}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+```[cite: 6]
+
+### Kya Add/Update Hua Hai?
+* **`resolve_user_uuid()`:** Agar request mein `user_id` empty ya invalid UUID aata hai, toh automatically `b2e9e0d1-760b-4e83-a617-72e5777eb626` (`DEFAULT_USER_UUID`) use hoga — `22P02` error nahi aayega.
+* **Safe `IG_COOKIES_B64` Decode:** Render environment mein `IG_COOKIES_B64` set hone par `cookies.txt` banakar `yt-dlp` ko pass karta hai, aur decode error aane par crash karne ke bajaye log print karke proceed karta hai[cite: 6].
