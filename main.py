@@ -539,4 +539,9 @@ def delete_reel(reel_id: str, user_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
-```[cite: 6]
+supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", resolved_uid).execute()
+        return {"status": "ok", "deleted_id": reel_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
