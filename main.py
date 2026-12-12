@@ -60,13 +60,35 @@ def resolve_user_uuid(raw_user_id: str | None) -> str:
     return DEFAULT_USER_UUID
 
 
+def prepare_ig_input_url(raw_url: str) -> tuple[str, bool]:
+    """Returns (target_url, is_story) supporting /reel/, /p/, /tv/, /stories/, and @username."""
+    cleaned = (raw_url or "").strip()
+    if re.match(r"^@?[A-Za-z0-9._-]+$", cleaned) and "instagram.com" not in cleaned.lower():
+        username = cleaned.lstrip("@")
+        return f"https://www.instagram.com/stories/{username}/", True
+
+    parsed = urlparse(cleaned)
+    parts = [p for p in parsed.path.split("/") if p]
+    is_story = len(parts) >= 1 and parts[0].lower() == "stories"
+    return cleaned, is_story
+
+
 def canonicalize_ig_url(raw_url: str) -> str:
-    parsed = urlparse(raw_url.strip())
+    target_url, is_story = prepare_ig_input_url(raw_url)
+    parsed = urlparse(target_url.strip())
     parts = [p for p in parsed.path.split("/") if p]
     if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
         kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
         code = parts[1].strip()
         return f"https://www.instagram.com/{kind}/{code}/"
+    if is_story and len(parts) >= 2:
+        user_part = parts[1].strip()
+        story_id = parts[2].strip() if len(parts) >= 3 else ""
+        return (
+            f"https://www.instagram.com/stories/{user_part}/{story_id}/"
+            if story_id
+            else f"https://www.instagram.com/stories/{user_part}/"
+        )
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
 
 
@@ -93,6 +115,8 @@ def normalize_username(raw_user: str | None, url: str) -> str:
 
     parsed = urlparse(url)
     parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() == "stories":
+        return f"@{parts[1]}"
     if len(parts) >= 2 and parts[0].lower() not in {"reel", "reels", "p", "tv", "stories"}:
         return f"@{parts[0]}"
     return "@instagram_creator"
@@ -124,6 +148,14 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
 
 
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
+    target_url, is_story = prepare_ig_input_url(url)
+
+    if is_story and not IG_COOKIES_B64:
+        raise RuntimeError(
+            "Instagram Story download ke liye login cookies chahiye. "
+            "Render env mein IG_COOKIES_B64 (Netscape cookies.txt base64) set karein."
+        )
+
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
         ffmpeg_exe = get_ffmpeg_path()
@@ -161,7 +193,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             except Exception as exc:
                 print(f"[COOKIES WARNING] Failed to decode IG_COOKIES_B64: {exc}")
 
-        cmd.append(url)
+        cmd.append(target_url)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
@@ -237,7 +269,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if not video_bytes:
             raise RuntimeError("Downloaded video file not found")
 
-        ig_username = normalize_username(raw_username, url)
+        ig_username = normalize_username(raw_username, target_url)
         return video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username
 
 
@@ -301,12 +333,17 @@ def build_manual_title_and_category(
     custom_category: str | None,
     context_text: str,
     ig_username: str,
+    is_story: bool = False,
 ) -> tuple[str, str]:
     clean_title = (custom_title or "").strip()
     if not clean_title:
-        clean_title = context_text[:65].strip() if context_text else f"Reel by {ig_username}"
+        default_prefix = f"Story by {ig_username}" if is_story else f"Reel by {ig_username}"
+        clean_title = context_text[:65].strip() if context_text else default_prefix
 
-    clean_cat = normalize_category_label(custom_category, "General")
+    default_cat = "Stories" if is_story else "General"
+    clean_cat = normalize_category_label(custom_category, default_cat)
+    if is_story and (custom_category or "").strip().lower() in {"", "general"}:
+        clean_cat = "Stories"
     return clean_title[:80], clean_cat
 
 
@@ -387,19 +424,20 @@ def health():
 
 @app.post("/api/reels/process")
 def process_reel(payload: ReelRequest):
-    url = payload.url.strip()
-    if not url.startswith(("http://", "https://")):
+    raw_url = payload.url.strip()
+    target_url, is_story = prepare_ig_input_url(raw_url)
+    if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     user_uuid = resolve_user_uuid(payload.user_id)
-    canonical_url = canonicalize_ig_url(url)
+    canonical_url = canonicalize_ig_url(raw_url)
 
     try:
         existing_dupe = (
             supabase.table("user_reels")
             .select("id, ai_title, category, video_url, thumbnail_url, source_url")
             .eq("user_id", user_uuid)
-            .in_("source_url", [url, canonical_url])
+            .in_("source_url", [raw_url, target_url, canonical_url])
             .limit(1)
             .execute()
         )
@@ -409,17 +447,18 @@ def process_reel(payload: ReelRequest):
                 status_code=409,
                 detail={
                     "error": "duplicate_reel",
-                    "message": f"Yeh reel pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "message": f"Yeh reel/story pehle se '{existing_row.get('category')}' category mein saved hai.",
                     "existing": existing_row,
                 },
             )
 
-        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
+        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(raw_url)
         reel_title, category = build_manual_title_and_category(
             custom_title=payload.title,
             custom_category=payload.category,
             context_text=caption_context,
             ig_username=ig_username,
+            is_story=is_story,
         )
         thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
 
