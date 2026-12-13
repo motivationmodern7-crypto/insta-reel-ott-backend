@@ -209,7 +209,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if is_ig_story and not IG_COOKIES_B64:
             raise RuntimeError("Instagram Story download karne ke liye Render mein IG_COOKIES_B64 set hona zaroori hai.")
 
-       base_cmd = [
+        base_cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
@@ -340,7 +340,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             video_bytes = convert_image_to_mp4(ffmpeg_exe, thumb_path, out_mp4, duration=5)
 
         if not video_bytes:
-            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip() if proc else "yt-dlp failed"
             if is_ig_story:
                 raise RuntimeError(f"Story download nahi ho saki (cookies expire ya story 24h se purani ho sakti hai): {err_msg}")
             raise RuntimeError(f"Reel download error: {err_msg}")
