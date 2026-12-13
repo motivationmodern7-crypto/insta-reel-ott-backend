@@ -30,6 +30,7 @@ SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABA
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
+FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
@@ -60,36 +61,26 @@ def resolve_user_uuid(raw_user_id: str | None) -> str:
     return DEFAULT_USER_UUID
 
 
-def prepare_ig_input_url(raw_url: str) -> tuple[str, bool]:
-    """Returns (target_url, is_story) supporting /reel/, /p/, /tv/, /stories/, and @username."""
-    cleaned = (raw_url or "").strip()
-    if re.match(r"^@?[A-Za-z0-9._-]+$", cleaned) and "instagram.com" not in cleaned.lower():
-        username = cleaned.lstrip("@")
-        return f"https://www.instagram.com/stories/{username}/", True
-
-    parsed = urlparse(cleaned)
-    parts = [p for p in parsed.path.split("/") if p]
-    is_story = len(parts) >= 1 and parts[0].lower() == "stories"
-    return cleaned, is_story
-
-
 def canonicalize_ig_url(raw_url: str) -> str:
-    target_url, is_story = prepare_ig_input_url(raw_url)
-    parsed = urlparse(target_url.strip())
+    parsed = urlparse(raw_url.strip())
+    host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
-    if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
-        kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
-        code = parts[1].strip()
-        return f"https://www.instagram.com/{kind}/{code}/"
-    if is_story and len(parts) >= 2:
-        user_part = parts[1].strip()
-        story_id = parts[2].strip() if len(parts) >= 3 else ""
-        return (
-            f"https://www.instagram.com/stories/{user_part}/{story_id}/"
-            if story_id
-            else f"https://www.instagram.com/stories/{user_part}/"
-        )
-    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
+
+    # Instagram links
+    if "instagram.com" in host:
+        if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
+            kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
+            code = parts[1].strip()
+            return f"https://www.instagram.com/{kind}/{code}/"
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
+
+    # Facebook links (preserve ?v=... for /watch/ links)
+    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
+        if parsed.query and "v=" in parsed.query:
+            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+
+    return raw_url.strip()
 
 
 def build_telegram_link(chat_id: str, message_id: int) -> str:
@@ -114,11 +105,13 @@ def normalize_username(raw_user: str | None, url: str) -> str:
         return candidate
 
     parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
-    if len(parts) >= 2 and parts[0].lower() == "stories":
-        return f"@{parts[1]}"
-    if len(parts) >= 2 and parts[0].lower() not in {"reel", "reels", "p", "tv", "stories"}:
+    ignored = {"reel", "reels", "p", "tv", "stories", "share", "watch", "videos", "groups"}
+    if len(parts) >= 2 and parts[0].lower() not in ignored:
         return f"@{parts[0]}"
+    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
+        return "@facebook_creator"
     return "@instagram_creator"
 
 
@@ -148,22 +141,20 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
 
 
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
-    target_url, is_story = prepare_ig_input_url(url)
-
-    if is_story and not IG_COOKIES_B64:
-        raise RuntimeError(
-            "Instagram Story download ke liye login cookies chahiye. "
-            "Render env mein IG_COOKIES_B64 (Netscape cookies.txt base64) set karein."
-        )
-
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
         ffmpeg_exe = get_ffmpeg_path()
+
+        host = (urlparse(url).netloc or "").lower()
+        is_instagram = "instagram.com" in host
+        is_facebook = any(d in host for d in ("facebook.com", "fb.watch", "fb.com"))
 
         cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             "--sleep-interval",
             "1",
             "--max-sleep-interval",
@@ -183,17 +174,19 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if ffmpeg_exe:
             cmd.extend(["--ffmpeg-location", ffmpeg_exe])
 
-        if IG_COOKIES_B64:
+        active_cookies_b64 = IG_COOKIES_B64 if is_instagram else (FB_COOKIES_B64 if is_facebook else "")
+
+        if active_cookies_b64:
             try:
-                cookie_bytes = base64.b64decode(IG_COOKIES_B64)
+                cookie_bytes = base64.b64decode(active_cookies_b64)
                 cookies_path = os.path.join(tmpdir, "cookies.txt")
                 with open(cookies_path, "wb") as cf:
                     cf.write(cookie_bytes)
                 cmd.extend(["--cookies", cookies_path])
             except Exception as exc:
-                print(f"[COOKIES WARNING] Failed to decode IG_COOKIES_B64: {exc}")
+                print(f"[COOKIES WARNING] Failed to decode cookies: {exc}")
 
-        cmd.append(target_url)
+        cmd.append(url)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if proc.returncode != 0:
@@ -269,7 +262,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if not video_bytes:
             raise RuntimeError("Downloaded video file not found")
 
-        ig_username = normalize_username(raw_username, target_url)
+        ig_username = normalize_username(raw_username, url)
         return video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username
 
 
@@ -333,17 +326,12 @@ def build_manual_title_and_category(
     custom_category: str | None,
     context_text: str,
     ig_username: str,
-    is_story: bool = False,
 ) -> tuple[str, str]:
     clean_title = (custom_title or "").strip()
     if not clean_title:
-        default_prefix = f"Story by {ig_username}" if is_story else f"Reel by {ig_username}"
-        clean_title = context_text[:65].strip() if context_text else default_prefix
+        clean_title = context_text[:65].strip() if context_text else f"Reel by {ig_username}"
 
-    default_cat = "Stories" if is_story else "General"
-    clean_cat = normalize_category_label(custom_category, default_cat)
-    if is_story and (custom_category or "").strip().lower() in {"", "general"}:
-        clean_cat = "Stories"
+    clean_cat = normalize_category_label(custom_category, "General")
     return clean_title[:80], clean_cat
 
 
@@ -424,20 +412,19 @@ def health():
 
 @app.post("/api/reels/process")
 def process_reel(payload: ReelRequest):
-    raw_url = payload.url.strip()
-    target_url, is_story = prepare_ig_input_url(raw_url)
-    if not target_url.startswith(("http://", "https://")):
+    url = payload.url.strip()
+    if not url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     user_uuid = resolve_user_uuid(payload.user_id)
-    canonical_url = canonicalize_ig_url(raw_url)
+    canonical_url = canonicalize_ig_url(url)
 
     try:
         existing_dupe = (
             supabase.table("user_reels")
             .select("id, ai_title, category, video_url, thumbnail_url, source_url")
             .eq("user_id", user_uuid)
-            .in_("source_url", [raw_url, target_url, canonical_url])
+            .in_("source_url", [url, canonical_url])
             .limit(1)
             .execute()
         )
@@ -447,18 +434,17 @@ def process_reel(payload: ReelRequest):
                 status_code=409,
                 detail={
                     "error": "duplicate_reel",
-                    "message": f"Yeh reel/story pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "message": f"Yeh reel pehle se '{existing_row.get('category')}' category mein saved hai.",
                     "existing": existing_row,
                 },
             )
 
-        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(raw_url)
+        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
         reel_title, category = build_manual_title_and_category(
             custom_title=payload.title,
             custom_category=payload.category,
             context_text=caption_context,
             ig_username=ig_username,
-            is_story=is_story,
         )
         thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
 
@@ -466,7 +452,7 @@ def process_reel(payload: ReelRequest):
             f"{reel_title}\n"
             f"Category: {category}\n"
             f"Creator: {ig_username}\n"
-            f"Instagram: {canonical_url}"
+            f"Source: {canonical_url}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
         del video_bytes, thumb_bytes
