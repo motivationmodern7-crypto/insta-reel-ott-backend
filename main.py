@@ -33,6 +33,7 @@ TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").st
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
 FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
 YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
@@ -126,8 +127,8 @@ def normalize_username(raw_user: str | None, url: str) -> str:
         return "@facebook_creator"
     if any(d in host for d in ("youtube.com", "youtu.be")):
         return "@youtube_creator"
-    if "dailymotion.com" in host:
-        return "@dailymotion_creator"
+    if "pixabay.com" in host:
+        return "@pixabay_creator"
     return "@instagram_creator"
 
 
@@ -219,7 +220,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
+            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -627,6 +628,12 @@ async def upload_reel_file(
 
 @app.post("/api/reels/auto-fetch")
 def auto_fetch_reel(payload: AutoFetchRequest):
+    if not PIXABAY_API_KEY:
+        raise HTTPException(
+            status_code=400,
+            detail="Render Environment mein PIXABAY_API_KEY add karein.",
+        )
+
     user_uuid = resolve_user_uuid(payload.user_id)
     clean_cat = normalize_category_label(payload.category, "General")
     extra_kw = (payload.keyword or "").strip()
@@ -646,87 +653,104 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             if r.get("source_url")
         }
 
-        # 2. Dailymotion Official Public Search API (No API Key, No IP Block)
-        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-            resp = client.get(
-                "https://api.dailymotion.com/videos",
+        # 2. Pixabay Official Video API (Zero Blocking, Direct MP4)
+        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            search_resp = client.get(
+                "https://pixabay.com/api/videos/",
                 params={
-                    "search": search_query,
-                    "limit": 25,
-                    "shorter_than": 2,
-                    "fields": "id,title,duration,url,owner.screenname",
+                    "key": PIXABAY_API_KEY,
+                    "q": search_query,
+                    "per_page": 25,
+                    "page": random.randint(1, 3),
                 },
             )
-            resp.raise_for_status()
-            items = (resp.json() or {}).get("list") or []
+            search_resp.raise_for_status()
+            hits = (search_resp.json() or {}).get("hits") or []
 
-            if not items:
-                resp = client.get(
-                    "https://api.dailymotion.com/videos",
+            if not hits:
+                search_resp = client.get(
+                    "https://pixabay.com/api/videos/",
                     params={
-                        "search": search_query,
-                        "limit": 25,
-                        "fields": "id,title,duration,url,owner.screenname",
+                        "key": PIXABAY_API_KEY,
+                        "q": search_query,
+                        "per_page": 25,
+                        "page": 1,
                     },
                 )
-                resp.raise_for_status()
-                items = (resp.json() or {}).get("list") or []
+                search_resp.raise_for_status()
+                hits = (search_resp.json() or {}).get("hits") or []
 
-        candidates = []
-        for item in items:
-            vid_id = (item.get("id") or "").strip()
-            if not vid_id:
-                continue
-            vid_url = f"https://www.dailymotion.com/video/{vid_id}"
-            if vid_url.lower() not in existing_urls:
-                candidates.append(
-                    {
-                        "url": vid_url,
-                        "title": clean_caption_text(item.get("title") or ""),
-                        "creator": (item.get("owner.screenname") or "").strip(),
-                    }
-                )
+            if not hits:
+                raise RuntimeError(f"'{search_query}' ke liye koi video nahi mili. Koi doosra keyword try karein.")
 
-        if not candidates:
-            raise RuntimeError(f"'{search_query}' ke liye koi nayi video nahi mili. Koi doosra keyword try karein.")
+            random.shuffle(hits)
 
-        random.shuffle(candidates)
+            video_bytes = None
+            thumb_bytes = None
+            chosen_source_url = ""
+            chosen_title = ""
+            chosen_creator = "@pixabay_creator"
 
-        chosen = None
-        video_bytes = None
-        thumb_bytes = None
-        thumb_ext = "jpg"
-        caption_context = ""
-        creator_name = "@dailymotion_creator"
-        last_err = None
+            for item in hits:
+                source_url = (item.get("pageURL") or "").strip()
+                if not source_url or source_url.rstrip("/").lower() in existing_urls:
+                    continue
 
-        for cand in candidates[:5]:
-            try:
-                video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(cand["url"])
-                if video_bytes and len(video_bytes) < 48_000_000:
-                    chosen = cand
-                    break
-            except Exception as exc:
-                last_err = exc
-                continue
+                vids = item.get("videos") or {}
+                chosen_vid = None
+                for quality in ("medium", "small", "large", "tiny"):
+                    cand = vids.get(quality) or {}
+                    if cand.get("url") and (cand.get("size") or 0) < 45_000_000:
+                        chosen_vid = cand
+                        break
 
-        if not chosen or not video_bytes:
-            raise RuntimeError(str(last_err or "Video download nahi ho saki. Dobara try karein."))
+                if not chosen_vid:
+                    continue
 
-        final_creator = normalize_username(chosen["creator"] or creator_name, chosen["url"])
-        reel_title, category = build_manual_title_and_category(
-            custom_title=chosen["title"] or None,
-            custom_category=clean_cat,
-            context_text=caption_context,
-            ig_username=final_creator,
-        )
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+                try:
+                    v_resp = client.get(chosen_vid["url"], timeout=60.0)
+                    if v_resp.status_code == 200 and 50_000 < len(v_resp.content) < 48_000_000:
+                        video_bytes = v_resp.content
+                        chosen_source_url = source_url
+                        author = (item.get("user") or "creator").strip()
+                        handle = re.sub(r"[^a-zA-Z0-9_]", "", author.replace(" ", "_").lower()) or "creator"
+                        chosen_creator = f"@{handle}"
+                        tags = (item.get("tags") or "").strip()
+                        chosen_title = f"{clean_cat} — {tags}"[:75] if tags else f"{clean_cat} by {author}"
+
+                        thumb_url = (chosen_vid.get("thumbnail") or "").strip()
+                        if thumb_url:
+                            try:
+                                t_resp = client.get(thumb_url, timeout=20.0)
+                                if t_resp.status_code == 200 and t_resp.content:
+                                    thumb_bytes = t_resp.content
+                            except Exception:
+                                pass
+                        break
+                except Exception:
+                    continue
+
+        if not video_bytes:
+            raise RuntimeError(f"'{search_query}' ke liye koi nayi video nahi mili. Dobara try karein.")
+
+        # Agar Pixabay thumbnail nahi mila toh ffmpeg se 1st frame nikal lo
+        if not thumb_bytes:
+            ffmpeg_exe = get_ffmpeg_path()
+            if ffmpeg_exe:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    v_path = os.path.join(tmpdir, "v.mp4")
+                    t_path = os.path.join(tmpdir, "t.jpg")
+                    with open(v_path, "wb") as f:
+                        f.write(video_bytes)
+                    thumb_bytes = extract_video_thumbnail(ffmpeg_exe, v_path, t_path)
+
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, "jpg", user_uuid)
 
         tg_caption = (
-            f"{reel_title}\n"
-            f"Category: {category}\n"
-            f"Creator: {final_creator}\n"
-            f"Source: {chosen['url']}"
+            f"{chosen_title}\n"
+            f"Category: {clean_cat}\n"
+            f"Creator: {chosen_creator}\n"
+            f"Source: {chosen_source_url}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
         del video_bytes, thumb_bytes
@@ -737,13 +761,13 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             "video_url": telegram_link,
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
-            "ai_title": reel_title,
-            "category": category,
-            "ig_username": final_creator,
-            "source_url": chosen["url"],
+            "ai_title": chosen_title,
+            "category": clean_cat,
+            "ig_username": chosen_creator,
+            "source_url": chosen_source_url,
         }
         res = supabase.table("user_reels").insert(row).execute()
-        return {"status": "ok", "source_url": chosen["url"], "data": res.data}
+        return {"status": "ok", "source_url": chosen_source_url, "data": res.data}
     except HTTPException:
         raise
     except Exception as e:
