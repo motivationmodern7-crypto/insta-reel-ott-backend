@@ -224,12 +224,15 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "bv*+ba/b",
             "--merge-output-format",
             "mp4",
             "-o",
             output_template,
         ]
+
+        if is_youtube:
+            cmd.extend(["--extractor-args", "youtube:player_client=tv,web,android_vr"])
 
         if ffmpeg_exe:
             cmd.extend(["--ffmpeg-location", ffmpeg_exe])
@@ -681,9 +684,21 @@ def auto_fetch_reel(payload: AutoFetchRequest):
         if not candidates:
             raise RuntimeError(f"'{clean_cat}' ke liye koi nayi short video nahi mili. Koi keyword daal kar try karein.")
 
-        chosen_url = random.choice(candidates)
+        random.shuffle(candidates)
+        chosen_url = None
+        last_err = None
+        for cand_url in candidates[:4]:
+            try:
+                video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(cand_url)
+                chosen_url = cand_url
+                break
+            except Exception as exc:
+                last_err = exc
+                continue
 
-        video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(chosen_url)
+        if not chosen_url:
+            raise RuntimeError(str(last_err or "Koi bhi short video download nahi ho saki."))
+
         reel_title, category = build_manual_title_and_category(
             custom_title=None,
             custom_category=clean_cat,
