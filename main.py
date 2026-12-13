@@ -119,13 +119,15 @@ def normalize_username(raw_user: str | None, url: str) -> str:
     if len(parts) >= 2 and parts[0].lower() == "stories" and parts[1].lower() != "highlights":
         return f"@{parts[1]}"
 
-    ignored = {"reel", "reels", "p", "tv", "stories", "share", "watch", "videos", "groups", "shorts"}
+    ignored = {"reel", "reels", "p", "tv", "stories", "share", "watch", "videos", "video", "groups", "shorts"}
     if len(parts) >= 2 and parts[0].lower() not in ignored:
         return f"@{parts[0]}"
     if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
         return "@facebook_creator"
     if any(d in host for d in ("youtube.com", "youtu.be")):
         return "@youtube_creator"
+    if "dailymotion.com" in host:
+        return "@dailymotion_creator"
     return "@instagram_creator"
 
 
@@ -217,7 +219,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+            "best[height<=720][ext=mp4]/best[ext=mp4]/bestvideo[height<=720]+bestaudio/best",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -628,7 +630,7 @@ def auto_fetch_reel(payload: AutoFetchRequest):
     user_uuid = resolve_user_uuid(payload.user_id)
     clean_cat = normalize_category_label(payload.category, "General")
     extra_kw = (payload.keyword or "").strip()
-    search_query = f"{clean_cat} {extra_kw}".strip()
+    search_query = extra_kw if extra_kw else clean_cat
 
     try:
         # 1. Existing saved URLs nikal lo taaki duplicate na aaye
@@ -644,72 +646,87 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             if r.get("source_url")
         }
 
-        # 2. Direct Reels Search API (No yt-dlp, No YouTube block, Direct MP4)
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "application/json",
-        }
-        with httpx.Client(timeout=45.0, follow_redirects=True, headers=headers) as client:
-            search_resp = client.get(
-                "https://www.tikwm.com/api/feed/search",
-                params={"keywords": search_query, "count": 20, "cursor": 0, "HD": 1},
+        # 2. Dailymotion Official Public Search API (No API Key, No IP Block)
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            resp = client.get(
+                "https://api.dailymotion.com/videos",
+                params={
+                    "search": search_query,
+                    "limit": 25,
+                    "shorter_than": 2,
+                    "fields": "id,title,duration,url,owner.screenname",
+                },
             )
-            search_resp.raise_for_status()
-            search_json = search_resp.json()
+            resp.raise_for_status()
+            items = (resp.json() or {}).get("list") or []
 
-            videos = (search_json.get("data") or {}).get("videos") or []
-            if not videos:
-                raise RuntimeError(f"'{search_query}' ke liye koi video nahi mili. Koi doosra keyword try karein.")
+            if not items:
+                resp = client.get(
+                    "https://api.dailymotion.com/videos",
+                    params={
+                        "search": search_query,
+                        "limit": 25,
+                        "fields": "id,title,duration,url,owner.screenname",
+                    },
+                )
+                resp.raise_for_status()
+                items = (resp.json() or {}).get("list") or []
 
-            random.shuffle(videos)
+        candidates = []
+        for item in items:
+            vid_id = (item.get("id") or "").strip()
+            if not vid_id:
+                continue
+            vid_url = f"https://www.dailymotion.com/video/{vid_id}"
+            if vid_url.lower() not in existing_urls:
+                candidates.append(
+                    {
+                        "url": vid_url,
+                        "title": clean_caption_text(item.get("title") or ""),
+                        "creator": (item.get("owner.screenname") or "").strip(),
+                    }
+                )
 
-            video_bytes = None
-            thumb_bytes = None
-            chosen_source_url = ""
-            chosen_title = ""
-            chosen_creator = "@reelgram_creator"
+        if not candidates:
+            raise RuntimeError(f"'{search_query}' ke liye koi nayi video nahi mili. Koi doosra keyword try karein.")
 
-            for item in videos:
-                vid_id = str(item.get("video_id") or "").strip()
-                play_url = (item.get("play") or "").strip()
-                cover_url = (item.get("cover") or item.get("origin_cover") or "").strip()
-                author = item.get("author") or {}
-                unique_id = (author.get("unique_id") or author.get("nickname") or "creator").strip()
-                source_url = f"https://www.tiktok.com/@{unique_id}/video/{vid_id}" if vid_id else play_url
+        random.shuffle(candidates)
 
-                if not play_url or source_url.lower() in existing_urls:
-                    continue
+        chosen = None
+        video_bytes = None
+        thumb_bytes = None
+        thumb_ext = "jpg"
+        caption_context = ""
+        creator_name = "@dailymotion_creator"
+        last_err = None
 
-                try:
-                    v_resp = client.get(play_url, timeout=60.0)
-                    if v_resp.status_code == 200 and len(v_resp.content) > 50_000:
-                        video_bytes = v_resp.content
-                        chosen_source_url = source_url
-                        chosen_creator = f"@{unique_id.lstrip('@')}"
-                        raw_title = clean_caption_text(item.get("title") or "")
-                        chosen_title = raw_title[:75] if raw_title else f"{clean_cat} Reel by {chosen_creator}"
+        for cand in candidates[:5]:
+            try:
+                video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(cand["url"])
+                if video_bytes and len(video_bytes) < 48_000_000:
+                    chosen = cand
+                    break
+            except Exception as exc:
+                last_err = exc
+                continue
 
-                        if cover_url:
-                            try:
-                                t_resp = client.get(cover_url, timeout=20.0)
-                                if t_resp.status_code == 200 and t_resp.content:
-                                    thumb_bytes = t_resp.content
-                            except Exception:
-                                pass
-                        break
-                except Exception:
-                    continue
+        if not chosen or not video_bytes:
+            raise RuntimeError(str(last_err or "Video download nahi ho saki. Dobara try karein."))
 
-        if not video_bytes:
-            raise RuntimeError(f"'{search_query}' ke liye koi nayi video download nahi ho saki. Dobara try karein.")
-
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, "jpg", user_uuid)
+        final_creator = normalize_username(chosen["creator"] or creator_name, chosen["url"])
+        reel_title, category = build_manual_title_and_category(
+            custom_title=chosen["title"] or None,
+            custom_category=clean_cat,
+            context_text=caption_context,
+            ig_username=final_creator,
+        )
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
 
         tg_caption = (
-            f"{chosen_title}\n"
-            f"Category: {clean_cat}\n"
-            f"Creator: {chosen_creator}\n"
-            f"Source: {chosen_source_url}"
+            f"{reel_title}\n"
+            f"Category: {category}\n"
+            f"Creator: {final_creator}\n"
+            f"Source: {chosen['url']}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
         del video_bytes, thumb_bytes
@@ -720,13 +737,13 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             "video_url": telegram_link,
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
-            "ai_title": chosen_title,
-            "category": clean_cat,
-            "ig_username": chosen_creator,
-            "source_url": chosen_source_url,
+            "ai_title": reel_title,
+            "category": category,
+            "ig_username": final_creator,
+            "source_url": chosen["url"],
         }
         res = supabase.table("user_reels").insert(row).execute()
-        return {"status": "ok", "source_url": chosen_source_url, "data": res.data}
+        return {"status": "ok", "source_url": chosen["url"], "data": res.data}
     except HTTPException:
         raise
     except Exception as e:
