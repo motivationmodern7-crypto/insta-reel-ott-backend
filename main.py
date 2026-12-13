@@ -31,6 +31,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
 IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
 FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
+YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
