@@ -6,3 +6,4 @@ supabase
 google-genai
 yt-dlp
 imageio-ffmpeg
+python-multipart
