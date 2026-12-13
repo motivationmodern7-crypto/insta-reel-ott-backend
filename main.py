@@ -209,52 +209,62 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if is_ig_story and not IG_COOKIES_B64:
             raise RuntimeError("Instagram Story download karne ke liye Render mein IG_COOKIES_B64 set hona zaroori hai.")
 
-        cmd = [
+       base_cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
             "--user-agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "--sleep-interval",
-            "1",
-            "--max-sleep-interval",
-            "3",
             "--write-thumbnail",
             "--write-info-json",
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "bv*+ba/b",
+            "b/bv*+ba/best",
             "--merge-output-format",
             "mp4",
             "-o",
             output_template,
         ]
 
-        if is_youtube:
-            cmd.extend(["--extractor-args", "youtube:player_client=tv,web,android_vr"])
-
         if ffmpeg_exe:
-            cmd.extend(["--ffmpeg-location", ffmpeg_exe])
+            base_cmd.extend(["--ffmpeg-location", ffmpeg_exe])
 
         active_cookies_b64 = (
             IG_COOKIES_B64 if is_instagram
             else (FB_COOKIES_B64 if is_facebook else (YT_COOKIES_B64 if is_youtube else ""))
         )
 
+        cookies_path = None
         if active_cookies_b64:
             try:
                 cookie_bytes = base64.b64decode(active_cookies_b64)
                 cookies_path = os.path.join(tmpdir, "cookies.txt")
                 with open(cookies_path, "wb") as cf:
                     cf.write(cookie_bytes)
-                cmd.extend(["--cookies", cookies_path])
             except Exception as exc:
                 print(f"[COOKIES WARNING] Failed to decode cookies: {exc}")
 
-        cmd.append(url)
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if is_youtube:
+            yt_attempts = [
+                (["--extractor-args", "youtube:player_client=android_vr,ios"], False),
+                (["--extractor-args", "youtube:player_client=mweb,web_safari,tv_embedded"], True),
+            ]
+            proc = None
+            for extra_args, use_cookies in yt_attempts:
+                cmd = list(base_cmd) + extra_args
+                if use_cookies and cookies_path:
+                    cmd.extend(["--cookies", cookies_path])
+                cmd.append(url)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if proc.returncode == 0:
+                    break
+        else:
+            cmd = list(base_cmd)
+            if cookies_path:
+                cmd.extend(["--cookies", cookies_path])
+            cmd.append(url)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
         video_bytes = None
         thumb_bytes = None
