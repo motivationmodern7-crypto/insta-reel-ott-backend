@@ -729,3 +729,102 @@ async def upload_reel_file(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+
+class AutoFetchRequest(BaseModel):
+    category: str = "General"
+    user_id: str | None = None
+    keyword: str | None = None
+
+
+@app.post("/api/reels/auto-fetch")
+def auto_fetch_reel(payload: AutoFetchRequest):
+    import random
+
+    user_uuid = resolve_user_uuid(payload.user_id)
+    clean_cat = normalize_category_label(payload.category, "General")
+    extra_kw = (payload.keyword or "").strip()
+    search_query = f"{clean_cat} {extra_kw} shorts".strip()
+
+    try:
+        # 1. Existing saved URLs nikal lo taaki duplicate na aaye
+        existing_res = (
+            supabase.table("user_reels")
+            .select("source_url")
+            .eq("user_id", user_uuid)
+            .execute()
+        )
+        existing_urls = {
+            (r.get("source_url") or "").strip().rstrip("/").lower()
+            for r in (existing_res.data or [])
+            if r.get("source_url")
+        }
+
+        # 2. YouTube Shorts search (fast metadata only)
+        search_cmd = [
+            "yt-dlp",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            f"ytsearch15:{search_query}",
+        ]
+        s_proc = subprocess.run(search_cmd, capture_output=True, text=True, timeout=45)
+        if s_proc.returncode != 0 or not s_proc.stdout.strip():
+            raise RuntimeError("Auto-search fail ho gaya. Thodi der baad try karein.")
+
+        search_data = json.loads(s_proc.stdout)
+        entries = search_data.get("entries") or []
+
+        candidates = []
+        for item in entries:
+            vid_id = item.get("id")
+            if not vid_id:
+                continue
+            duration = item.get("duration")
+            # Sirf short videos (<= 65 sec) prefer karein
+            if duration and duration > 65:
+                continue
+            short_url = f"https://www.youtube.com/shorts/{vid_id}"
+            if short_url.lower() not in existing_urls:
+                candidates.append(short_url)
+
+        if not candidates:
+            raise RuntimeError(f"'{clean_cat}' ke liye koi nayi short video nahi mili. Koi keyword daal kar try karein.")
+
+        chosen_url = random.choice(candidates)
+
+        # 3. Download, Telegram upload & Supabase save
+        video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(chosen_url)
+        reel_title, category = build_manual_title_and_category(
+            custom_title=None,
+            custom_category=clean_cat,
+            context_text=caption_context,
+            ig_username=creator_name,
+        )
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+
+        tg_caption = (
+            f"{reel_title}\n"
+            f"Category: {category}\n"
+            f"Creator: {creator_name}\n"
+            f"Source: {chosen_url}"
+        )
+        telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
+        del video_bytes, thumb_bytes
+        gc.collect()
+
+        row = {
+            "user_id": user_uuid,
+            "video_url": telegram_link,
+            "tg_file_id": tg_file_id,
+            "thumbnail_url": thumbnail_url,
+            "ai_title": reel_title,
+            "category": category,
+            "ig_username": creator_name,
+            "source_url": chosen_url,
+        }
+        res = supabase.table("user_reels").insert(row).execute()
+        return {"status": "ok", "source_url": chosen_url, "data": res.data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Auto-fetch failed: {str(e)}")
