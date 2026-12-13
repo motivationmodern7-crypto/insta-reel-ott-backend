@@ -9,7 +9,7 @@ import uuid
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -635,3 +635,97 @@ def delete_reel(reel_id: str, user_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+
+def extract_video_thumbnail(ffmpeg_exe: str | None, video_path: str, out_jpg_path: str) -> bytes | None:
+    if not ffmpeg_exe:
+        return None
+    try:
+        subprocess.run(
+            [ffmpeg_exe, "-y", "-i", video_path, "-ss", "00:00:01", "-vframes", "1", out_jpg_path],
+            capture_output=True,
+            timeout=20,
+        )
+        if os.path.isfile(out_jpg_path):
+            with open(out_jpg_path, "rb") as tf:
+                return tf.read()
+    except Exception:
+        pass
+    return None
+
+
+@app.post("/api/reels/upload")
+async def upload_reel_file(
+    file: UploadFile = File(...),
+    user_id: str | None = Form(None),
+    title: str | None = Form(None),
+    category: str | None = Form(None),
+    creator: str | None = Form(None),
+):
+    user_uuid = resolve_user_uuid(user_id)
+    filename = (file.filename or "upload.mp4").strip()
+    content_type = (file.content_type or "").lower()
+    ext = os.path.splitext(filename)[1].lower()
+
+    is_image = content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp"}
+    is_video = content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+
+    if not is_image and not is_video:
+        raise HTTPException(status_code=400, detail="Sirf Video ya Image file upload karein.")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty file.")
+
+    try:
+        ffmpeg_exe = get_ffmpeg_path()
+        video_bytes = None
+        thumb_bytes = None
+        thumb_ext = "jpg"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = os.path.join(tmpdir, f"input{ext or ('.jpg' if is_image else '.mp4')}")
+            with open(in_path, "wb") as f:
+                f.write(raw_bytes)
+
+            if is_image:
+                thumb_bytes = raw_bytes
+                thumb_ext = "png" if ext == ".png" else ("webp" if ext == ".webp" else "jpg")
+                if not ffmpeg_exe:
+                    raise RuntimeError("Photo ko video banane ke liye ffmpeg available nahi hai.")
+                out_mp4 = os.path.join(tmpdir, "photo_story.mp4")
+                video_bytes = convert_image_to_mp4(ffmpeg_exe, in_path, out_mp4, duration=5)
+            else:
+                video_bytes = raw_bytes
+                out_thumb = os.path.join(tmpdir, "thumb.jpg")
+                thumb_bytes = extract_video_thumbnail(ffmpeg_exe, in_path, out_thumb)
+
+        clean_creator = (creator or "").strip()
+        if clean_creator and not clean_creator.startswith("@"):
+            clean_creator = f"@{clean_creator}"
+        ig_username = clean_creator or "@uploaded_story"
+
+        reel_title = (title or "").strip() or os.path.splitext(filename)[0][:65] or "Uploaded Story"
+        clean_cat = normalize_category_label(category, "General")
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+
+        tg_caption = f"{reel_title}\nCategory: {clean_cat}\nCreator: {ig_username}"
+        telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
+        del video_bytes, thumb_bytes, raw_bytes
+        gc.collect()
+
+        row = {
+            "user_id": user_uuid,
+            "video_url": telegram_link,
+            "tg_file_id": tg_file_id,
+            "thumbnail_url": thumbnail_url,
+            "ai_title": reel_title[:80],
+            "category": clean_cat,
+            "ig_username": ig_username,
+            "source_url": "",
+        }
+        res = supabase.table("user_reels").insert(row).execute()
+        return {"status": "ok", "data": res.data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
