@@ -66,8 +66,10 @@ def canonicalize_ig_url(raw_url: str) -> str:
     host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
 
-    # Instagram links
+    # Instagram links (Reels, Posts, TV, Stories & Highlights)
     if "instagram.com" in host:
+        if len(parts) >= 3 and parts[0].lower() == "stories":
+            return f"https://www.instagram.com/stories/{parts[1]}/{parts[2]}/"
         if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
             kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
             code = parts[1].strip()
@@ -107,6 +109,11 @@ def normalize_username(raw_user: str | None, url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
+
+    # Extract username from /stories/<username>/<id>
+    if len(parts) >= 2 and parts[0].lower() == "stories" and parts[1].lower() != "highlights":
+        return f"@{parts[1]}"
+
     ignored = {"reel", "reels", "p", "tv", "stories", "share", "watch", "videos", "groups"}
     if len(parts) >= 2 and parts[0].lower() not in ignored:
         return f"@{parts[0]}"
@@ -140,14 +147,39 @@ def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
         return f"Inspect error: {exc}"
 
 
+def convert_image_to_mp4(ffmpeg_exe: str, image_path: str, out_mp4_path: str, duration: int = 5) -> bytes:
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-loop", "1",
+        "-i", image_path,
+        "-t", str(duration),
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        out_mp4_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0 or not os.path.isfile(out_mp4_path):
+        raise RuntimeError(f"Photo story conversion failed: {(proc.stderr or '').strip()}")
+    with open(out_mp4_path, "rb") as vf:
+        return vf.read()
+
+
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "reel.%(ext)s")
         ffmpeg_exe = get_ffmpeg_path()
 
-        host = (urlparse(url).netloc or "").lower()
+        parsed = urlparse(url)
+        host = (parsed.netloc or "").lower()
         is_instagram = "instagram.com" in host
+        is_ig_story = is_instagram and "/stories/" in (parsed.path or "").lower()
         is_facebook = any(d in host for d in ("facebook.com", "fb.watch", "fb.com"))
+
+        if is_ig_story and not IG_COOKIES_B64:
+            raise RuntimeError("Instagram Story download karne ke liye Render mein IG_COOKIES_B64 set hona zaroori hai.")
 
         cmd = [
             "yt-dlp",
@@ -189,12 +221,10 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         cmd.append(url)
 
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-            raise RuntimeError(f"Reel download error: {err_msg}")
 
         video_bytes = None
         thumb_bytes = None
+        thumb_path = None
         thumb_ext = "jpg"
         caption_context = ""
         raw_username = ""
@@ -222,6 +252,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
                 continue
             lower = fname.lower()
             if lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
+                thumb_path = fpath
                 thumb_ext = (
                     "png"
                     if lower.endswith(".png")
@@ -259,8 +290,16 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
                 except Exception:
                     pass
 
+        # Photo Story fallback: convert downloaded image into a 5-second MP4 so player works seamlessly
+        if not video_bytes and thumb_path and ffmpeg_exe:
+            out_mp4 = os.path.join(tmpdir, "photo_story.mp4")
+            video_bytes = convert_image_to_mp4(ffmpeg_exe, thumb_path, out_mp4, duration=5)
+
         if not video_bytes:
-            raise RuntimeError("Downloaded video file not found")
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
+            if is_ig_story:
+                raise RuntimeError(f"Story download nahi ho saki (cookies expire ya story 24h se purani ho sakti hai): {err_msg}")
+            raise RuntimeError(f"Reel download error: {err_msg}")
 
         ig_username = normalize_username(raw_username, url)
         return video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username
@@ -434,7 +473,7 @@ def process_reel(payload: ReelRequest):
                 status_code=409,
                 detail={
                     "error": "duplicate_reel",
-                    "message": f"Yeh reel pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "message": f"Yeh reel/story pehle se '{existing_row.get('category')}' category mein saved hai.",
                     "existing": existing_row,
                 },
             )
