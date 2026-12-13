@@ -74,7 +74,6 @@ def canonicalize_ig_url(raw_url: str) -> str:
     host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
 
-    # Instagram links (Reels, Posts, TV, Stories & Highlights)
     if "instagram.com" in host:
         if len(parts) >= 3 and parts[0].lower() == "stories":
             return f"https://www.instagram.com/stories/{parts[1]}/{parts[2]}/"
@@ -84,7 +83,6 @@ def canonicalize_ig_url(raw_url: str) -> str:
             return f"https://www.instagram.com/{kind}/{code}/"
         return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
 
-    # Facebook links (preserve ?v=... for /watch/ links)
     if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
         if parsed.query and "v=" in parsed.query:
             return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
@@ -118,7 +116,6 @@ def normalize_username(raw_user: str | None, url: str) -> str:
     host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
 
-    # Extract username from /stories/<username>/<id>
     if len(parts) >= 2 and parts[0].lower() == "stories" and parts[1].lower() != "highlights":
         return f"@{parts[1]}"
 
@@ -209,7 +206,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         if is_ig_story and not IG_COOKIES_B64:
             raise RuntimeError("Instagram Story download karne ke liye Render mein IG_COOKIES_B64 set hona zaroori hai.")
 
-        base_cmd = [
+        cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
@@ -220,7 +217,7 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
             "--convert-thumbnails",
             "jpg",
             "-f",
-            "b/bv*+ba/best",
+            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -228,43 +225,25 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
         ]
 
         if ffmpeg_exe:
-            base_cmd.extend(["--ffmpeg-location", ffmpeg_exe])
+            cmd.extend(["--ffmpeg-location", ffmpeg_exe])
 
         active_cookies_b64 = (
             IG_COOKIES_B64 if is_instagram
             else (FB_COOKIES_B64 if is_facebook else (YT_COOKIES_B64 if is_youtube else ""))
         )
 
-        cookies_path = None
         if active_cookies_b64:
             try:
                 cookie_bytes = base64.b64decode(active_cookies_b64)
                 cookies_path = os.path.join(tmpdir, "cookies.txt")
                 with open(cookies_path, "wb") as cf:
                     cf.write(cookie_bytes)
+                cmd.extend(["--cookies", cookies_path])
             except Exception as exc:
                 print(f"[COOKIES WARNING] Failed to decode cookies: {exc}")
 
-        if is_youtube:
-            yt_attempts = [
-                (["--extractor-args", "youtube:player_client=android_vr,ios"], False),
-                (["--extractor-args", "youtube:player_client=mweb,web_safari,tv_embedded"], True),
-            ]
-            proc = None
-            for extra_args, use_cookies in yt_attempts:
-                cmd = list(base_cmd) + extra_args
-                if use_cookies and cookies_path:
-                    cmd.extend(["--cookies", cookies_path])
-                cmd.append(url)
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-                if proc.returncode == 0:
-                    break
-        else:
-            cmd = list(base_cmd)
-            if cookies_path:
-                cmd.extend(["--cookies", cookies_path])
-            cmd.append(url)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        cmd.append(url)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
         video_bytes = None
         thumb_bytes = None
@@ -334,13 +313,12 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
                 except Exception:
                     pass
 
-        # Photo Story fallback: convert downloaded image into a 5-second MP4 so player works seamlessly
         if not video_bytes and thumb_path and ffmpeg_exe:
             out_mp4 = os.path.join(tmpdir, "photo_story.mp4")
             video_bytes = convert_image_to_mp4(ffmpeg_exe, thumb_path, out_mp4, duration=5)
 
         if not video_bytes:
-            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip() if proc else "yt-dlp failed"
+            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
             if is_ig_story:
                 raise RuntimeError(f"Story download nahi ho saki (cookies expire ya story 24h se purani ho sakti hai): {err_msg}")
             raise RuntimeError(f"Reel download error: {err_msg}")
@@ -650,9 +628,10 @@ def auto_fetch_reel(payload: AutoFetchRequest):
     user_uuid = resolve_user_uuid(payload.user_id)
     clean_cat = normalize_category_label(payload.category, "General")
     extra_kw = (payload.keyword or "").strip()
-    search_query = f"{clean_cat} {extra_kw} shorts".strip()
+    search_query = f"{clean_cat} {extra_kw}".strip()
 
     try:
+        # 1. Existing saved URLs nikal lo taaki duplicate na aaye
         existing_res = (
             supabase.table("user_reels")
             .select("source_url")
@@ -665,63 +644,72 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             if r.get("source_url")
         }
 
-        search_cmd = [
-            "yt-dlp",
-            "--flat-playlist",
-            "--dump-single-json",
-            "--no-warnings",
-            f"ytsearch15:{search_query}",
-        ]
-        s_proc = subprocess.run(search_cmd, capture_output=True, text=True, timeout=45)
-        if s_proc.returncode != 0 or not s_proc.stdout.strip():
-            raise RuntimeError("Auto-search fail ho gaya. Thodi der baad try karein.")
+        # 2. Direct Reels Search API (No yt-dlp, No YouTube block, Direct MP4)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        }
+        with httpx.Client(timeout=45.0, follow_redirects=True, headers=headers) as client:
+            search_resp = client.get(
+                "https://www.tikwm.com/api/feed/search",
+                params={"keywords": search_query, "count": 20, "cursor": 0, "HD": 1},
+            )
+            search_resp.raise_for_status()
+            search_json = search_resp.json()
 
-        search_data = json.loads(s_proc.stdout)
-        entries = search_data.get("entries") or []
+            videos = (search_json.get("data") or {}).get("videos") or []
+            if not videos:
+                raise RuntimeError(f"'{search_query}' ke liye koi video nahi mili. Koi doosra keyword try karein.")
 
-        candidates = []
-        for item in entries:
-            vid_id = item.get("id")
-            if not vid_id:
-                continue
-            duration = item.get("duration")
-            if duration and duration > 65:
-                continue
-            short_url = f"https://www.youtube.com/shorts/{vid_id}"
-            if short_url.lower() not in existing_urls:
-                candidates.append(short_url)
+            random.shuffle(videos)
 
-        if not candidates:
-            raise RuntimeError(f"'{clean_cat}' ke liye koi nayi short video nahi mili. Koi keyword daal kar try karein.")
+            video_bytes = None
+            thumb_bytes = None
+            chosen_source_url = ""
+            chosen_title = ""
+            chosen_creator = "@reelgram_creator"
 
-        random.shuffle(candidates)
-        chosen_url = None
-        last_err = None
-        for cand_url in candidates[:4]:
-            try:
-                video_bytes, thumb_bytes, thumb_ext, caption_context, creator_name = download_reel_media(cand_url)
-                chosen_url = cand_url
-                break
-            except Exception as exc:
-                last_err = exc
-                continue
+            for item in videos:
+                vid_id = str(item.get("video_id") or "").strip()
+                play_url = (item.get("play") or "").strip()
+                cover_url = (item.get("cover") or item.get("origin_cover") or "").strip()
+                author = item.get("author") or {}
+                unique_id = (author.get("unique_id") or author.get("nickname") or "creator").strip()
+                source_url = f"https://www.tiktok.com/@{unique_id}/video/{vid_id}" if vid_id else play_url
 
-        if not chosen_url:
-            raise RuntimeError(str(last_err or "Koi bhi short video download nahi ho saki."))
+                if not play_url or source_url.lower() in existing_urls:
+                    continue
 
-        reel_title, category = build_manual_title_and_category(
-            custom_title=None,
-            custom_category=clean_cat,
-            context_text=caption_context,
-            ig_username=creator_name,
-        )
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+                try:
+                    v_resp = client.get(play_url, timeout=60.0)
+                    if v_resp.status_code == 200 and len(v_resp.content) > 50_000:
+                        video_bytes = v_resp.content
+                        chosen_source_url = source_url
+                        chosen_creator = f"@{unique_id.lstrip('@')}"
+                        raw_title = clean_caption_text(item.get("title") or "")
+                        chosen_title = raw_title[:75] if raw_title else f"{clean_cat} Reel by {chosen_creator}"
+
+                        if cover_url:
+                            try:
+                                t_resp = client.get(cover_url, timeout=20.0)
+                                if t_resp.status_code == 200 and t_resp.content:
+                                    thumb_bytes = t_resp.content
+                            except Exception:
+                                pass
+                        break
+                except Exception:
+                    continue
+
+        if not video_bytes:
+            raise RuntimeError(f"'{search_query}' ke liye koi nayi video download nahi ho saki. Dobara try karein.")
+
+        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, "jpg", user_uuid)
 
         tg_caption = (
-            f"{reel_title}\n"
-            f"Category: {category}\n"
-            f"Creator: {creator_name}\n"
-            f"Source: {chosen_url}"
+            f"{chosen_title}\n"
+            f"Category: {clean_cat}\n"
+            f"Creator: {chosen_creator}\n"
+            f"Source: {chosen_source_url}"
         )
         telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
         del video_bytes, thumb_bytes
@@ -732,13 +720,13 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             "video_url": telegram_link,
             "tg_file_id": tg_file_id,
             "thumbnail_url": thumbnail_url,
-            "ai_title": reel_title,
-            "category": category,
-            "ig_username": creator_name,
-            "source_url": chosen_url,
+            "ai_title": chosen_title,
+            "category": clean_cat,
+            "ig_username": chosen_creator,
+            "source_url": chosen_source_url,
         }
         res = supabase.table("user_reels").insert(row).execute()
-        return {"status": "ok", "source_url": chosen_url, "data": res.data}
+        return {"status": "ok", "source_url": chosen_source_url, "data": res.data}
     except HTTPException:
         raise
     except Exception as e:
