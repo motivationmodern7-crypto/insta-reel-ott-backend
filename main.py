@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 import tempfile
+import time
 import uuid
 from urllib.parse import urlparse
 
@@ -34,6 +35,10 @@ IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
 FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
 YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_YT_HOST = os.environ.get(
+    "RAPIDAPI_YT_HOST", "youtube-info-download-api.p.rapidapi.com"
+).strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
@@ -70,7 +75,27 @@ def resolve_user_uuid(raw_user_id: str | None) -> str:
     return DEFAULT_USER_UUID
 
 
+def extract_youtube_id(raw_url: str) -> str | None:
+    patterns = [
+        r"(?:youtube\.com/shorts/)([A-Za-z0-9_-]{11})",
+        r"(?:youtube\.com/watch\?.*v=)([A-Za-z0-9_-]{11})",
+        r"(?:youtu\.be/)([A-Za-z0-9_-]{11})",
+        r"(?:youtube\.com/embed/)([A-Za-z0-9_-]{11})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, raw_url.strip(), re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return None
+
+
 def canonicalize_ig_url(raw_url: str) -> str:
+    yt_id = extract_youtube_id(raw_url)
+    if yt_id:
+        if "/shorts/" in raw_url.lower():
+            return f"https://www.youtube.com/shorts/{yt_id}"
+        return f"https://www.youtube.com/watch?v={yt_id}"
+
     parsed = urlparse(raw_url.strip())
     host = (parsed.netloc or "").lower()
     parts = [p for p in parsed.path.split("/") if p]
@@ -192,6 +217,130 @@ def extract_video_thumbnail(ffmpeg_exe: str | None, video_path: str, out_jpg_pat
     except Exception:
         pass
     return None
+
+
+def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | None, str, str, str]:
+    if not RAPIDAPI_KEY:
+        raise RuntimeError(
+            "YouTube video download ke liye Render Environment mein RAPIDAPI_KEY add karein."
+        )
+
+    watch_url = f"https://www.youtube.com/watch?v={yt_id}"
+    yt_title = ""
+    yt_author = "@youtube_creator"
+    thumb_url = f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
+    thumb_bytes = None
+    video_bytes = None
+    last_err = "YouTube MP4 download nahi ho saka."
+
+    headers = {
+        "x-rapidapi-host": RAPIDAPI_YT_HOST,
+        "x-rapidapi-key": RAPIDAPI_KEY,
+    }
+
+    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+        # 1. Official YouTube oEmbed se Title, Creator aur Thumbnail nikal lo
+        try:
+            oe = client.get(
+                "https://www.youtube.com/oembed",
+                params={"url": watch_url, "format": "json"},
+                timeout=15.0,
+            )
+            if oe.is_success:
+                oe_data = oe.json()
+                yt_title = clean_caption_text(oe_data.get("title") or "")
+                if oe_data.get("author_name"):
+                    yt_author = normalize_username(oe_data["author_name"], url)
+                if oe_data.get("thumbnail_url"):
+                    thumb_url = oe_data["thumbnail_url"]
+        except Exception:
+            pass
+
+        # 2. RapidAPI YouTube Info & Download API (720p -> 480p -> 360p fallback for Telegram 50MB limit)
+        for fmt in ("720", "480", "360"):
+            try:
+                init_resp = client.get(
+                    f"https://{RAPIDAPI_YT_HOST}/ajax/download.php",
+                    headers=headers,
+                    params={"url": watch_url, "format": fmt},
+                    timeout=30.0,
+                )
+                if not init_resp.is_success:
+                    last_err = f"RapidAPI HTTP {init_resp.status_code}: {init_resp.text[:160]}"
+                    continue
+
+                init_data = init_resp.json() or {}
+                info_obj = init_data.get("info") or {}
+                if not yt_title and info_obj.get("title"):
+                    yt_title = clean_caption_text(info_obj["title"])
+                if info_obj.get("image"):
+                    thumb_url = info_obj["image"]
+
+                download_url = (init_data.get("download_url") or "").strip()
+                progress_url = (init_data.get("progress_url") or "").strip()
+                job_id = str(init_data.get("id") or "").strip()
+                if not progress_url and job_id:
+                    progress_url = f"https://p.savenow.to/api/progress?id={job_id}"
+
+                if not download_url and progress_url:
+                    for _ in range(45):
+                        time.sleep(1.5)
+                        p_resp = client.get(progress_url, timeout=20.0)
+                        if not p_resp.is_success:
+                            continue
+                        p_data = p_resp.json() or {}
+                        dl = (p_data.get("download_url") or "").strip()
+                        if dl:
+                            download_url = dl
+                            break
+                        prog = p_data.get("progress")
+                        if prog == 1000 and not dl:
+                            last_err = p_data.get("text") or "Conversion failed."
+                            break
+
+                if not download_url:
+                    last_err = init_data.get("message") or init_data.get("text") or "Download link timeout."
+                    continue
+
+                v_resp = client.get(download_url, timeout=120.0)
+                if v_resp.status_code != 200 or len(v_resp.content) < 20_000:
+                    last_err = f"MP4 file download failed (HTTP {v_resp.status_code})."
+                    continue
+
+                # Telegram Bot API 50MB limit check -> agar bada hai toh 480p/360p try karo
+                if len(v_resp.content) >= 48_000_000:
+                    last_err = f"{fmt}p file 50MB se badi thi, chhoti quality try ki ja rahi hai."
+                    continue
+
+                video_bytes = v_resp.content
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                continue
+
+        # 3. Thumbnail image download karo
+        if video_bytes and thumb_url:
+            try:
+                t_resp = client.get(thumb_url, timeout=20.0)
+                if t_resp.is_success and t_resp.content:
+                    thumb_bytes = t_resp.content
+            except Exception:
+                pass
+
+    if not video_bytes:
+        raise RuntimeError(f"YouTube download error: {last_err}")
+
+    if not thumb_bytes:
+        ffmpeg_exe = get_ffmpeg_path()
+        if ffmpeg_exe:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                v_path = os.path.join(tmpdir, "yt.mp4")
+                t_path = os.path.join(tmpdir, "thumb.jpg")
+                with open(v_path, "wb") as vf:
+                    vf.write(video_bytes)
+                thumb_bytes = extract_video_thumbnail(ffmpeg_exe, v_path, t_path)
+
+    return video_bytes, thumb_bytes, "jpg", yt_title, yt_author
 
 
 def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
@@ -482,13 +631,22 @@ def process_reel(payload: ReelRequest):
 
     user_uuid = resolve_user_uuid(payload.user_id)
     canonical_url = canonicalize_ig_url(url)
+    yt_id = extract_youtube_id(url)
 
     try:
+        dupe_urls = [url, canonical_url]
+        if yt_id:
+            dupe_urls.extend([
+                f"https://www.youtube.com/shorts/{yt_id}",
+                f"https://www.youtube.com/watch?v={yt_id}",
+                f"https://youtu.be/{yt_id}",
+            ])
+
         existing_dupe = (
             supabase.table("user_reels")
             .select("id, ai_title, category, video_url, thumbnail_url, source_url")
             .eq("user_id", user_uuid)
-            .in_("source_url", [url, canonical_url])
+            .in_("source_url", list(set(dupe_urls)))
             .limit(1)
             .execute()
         )
@@ -498,12 +656,21 @@ def process_reel(payload: ReelRequest):
                 status_code=409,
                 detail={
                     "error": "duplicate_reel",
-                    "message": f"Yeh reel/story pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "message": f"Yeh video pehle se '{existing_row.get('category')}' category mein saved hai.",
                     "existing": existing_row,
                 },
             )
 
-        video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
+        # YouTube Shorts/Videos -> RapidAPI MP4 Download -> Telegram Permanent Backup
+        if yt_id:
+            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = (
+                download_youtube_via_rapidapi(url, yt_id)
+            )
+        else:
+            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = (
+                download_reel_media(url)
+            )
+
         reel_title, category = build_manual_title_and_category(
             custom_title=payload.title,
             custom_category=payload.category,
@@ -640,7 +807,6 @@ def auto_fetch_reel(payload: AutoFetchRequest):
     search_query = extra_kw if extra_kw else clean_cat
 
     try:
-        # 1. Existing saved URLs nikal lo taaki duplicate na aaye
         existing_res = (
             supabase.table("user_reels")
             .select("source_url")
@@ -653,7 +819,6 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             if r.get("source_url")
         }
 
-        # 2. Pixabay Official Video API (Zero Blocking, Direct MP4)
         with httpx.Client(timeout=60.0, follow_redirects=True) as client:
             search_resp = client.get(
                 "https://pixabay.com/api/videos/",
@@ -733,7 +898,6 @@ def auto_fetch_reel(payload: AutoFetchRequest):
         if not video_bytes:
             raise RuntimeError(f"'{search_query}' ke liye koi nayi video nahi mili. Dobara try karein.")
 
-        # Agar Pixabay thumbnail nahi mila toh ffmpeg se 1st frame nikal lo
         if not thumb_bytes:
             ffmpeg_exe = get_ffmpeg_path()
             if ffmpeg_exe:
