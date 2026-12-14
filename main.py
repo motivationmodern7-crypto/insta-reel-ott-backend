@@ -36,9 +36,6 @@ FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
 YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
-RAPIDAPI_YT_HOST = os.environ.get(
-    "RAPIDAPI_YT_HOST", "youtube-info-download-api.p.rapidapi.com"
-).strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
@@ -222,24 +219,21 @@ def extract_video_thumbnail(ffmpeg_exe: str | None, video_path: str, out_jpg_pat
 def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | None, str, str, str]:
     if not RAPIDAPI_KEY:
         raise RuntimeError(
-            "YouTube video download ke liye Render Environment mein RAPIDAPI_KEY add karein."
+            "YouTube MP4 download karne ke liye Render Environment mein RAPIDAPI_KEY add karein."
         )
 
     watch_url = f"https://www.youtube.com/watch?v={yt_id}"
-    yt_title = ""
-    yt_author = "@youtube_creator"
-    thumb_url = f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
-    thumb_bytes = None
-    video_bytes = None
-    last_err = "YouTube MP4 download nahi ho saka."
-
-    headers = {
-        "x-rapidapi-host": RAPIDAPI_YT_HOST,
+    rapid_headers = {
+        "x-rapidapi-host": "youtube-info-download-api.p.rapidapi.com",
         "x-rapidapi-key": RAPIDAPI_KEY,
     }
 
+    yt_title = ""
+    yt_author = "@youtube_creator"
+    thumb_bytes = None
+
     with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        # 1. Official YouTube oEmbed se Title, Creator aur Thumbnail nikal lo
+        # 1. Fetch clean title, channel & HD thumbnail from official YouTube oEmbed
         try:
             oe = client.get(
                 "https://www.youtube.com/oembed",
@@ -251,93 +245,80 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
                 yt_title = clean_caption_text(oe_data.get("title") or "")
                 if oe_data.get("author_name"):
                     yt_author = normalize_username(oe_data["author_name"], url)
-                if oe_data.get("thumbnail_url"):
-                    thumb_url = oe_data["thumbnail_url"]
-        except Exception:
-            pass
-
-        # 2. RapidAPI YouTube Info & Download API (720p -> 480p -> 360p fallback for Telegram 50MB limit)
-        for fmt in ("720", "480", "360"):
-            try:
-                init_resp = client.get(
-                    f"https://{RAPIDAPI_YT_HOST}/ajax/download.php",
-                    headers=headers,
-                    params={"url": watch_url, "format": fmt},
-                    timeout=30.0,
-                )
-                if not init_resp.is_success:
-                    last_err = f"RapidAPI HTTP {init_resp.status_code}: {init_resp.text[:160]}"
-                    continue
-
-                init_data = init_resp.json() or {}
-                info_obj = init_data.get("info") or {}
-                if not yt_title and info_obj.get("title"):
-                    yt_title = clean_caption_text(info_obj["title"])
-                if info_obj.get("image"):
-                    thumb_url = info_obj["image"]
-
-                download_url = (init_data.get("download_url") or "").strip()
-                progress_url = (init_data.get("progress_url") or "").strip()
-                job_id = str(init_data.get("id") or "").strip()
-                if not progress_url and job_id:
-                    progress_url = f"https://p.savenow.to/api/progress?id={job_id}"
-
-                if not download_url and progress_url:
-                    for _ in range(45):
-                        time.sleep(1.5)
-                        p_resp = client.get(progress_url, timeout=20.0)
-                        if not p_resp.is_success:
-                            continue
-                        p_data = p_resp.json() or {}
-                        dl = (p_data.get("download_url") or "").strip()
-                        if dl:
-                            download_url = dl
-                            break
-                        prog = p_data.get("progress")
-                        if prog == 1000 and not dl:
-                            last_err = p_data.get("text") or "Conversion failed."
-                            break
-
-                if not download_url:
-                    last_err = init_data.get("message") or init_data.get("text") or "Download link timeout."
-                    continue
-
-                v_resp = client.get(download_url, timeout=120.0)
-                if v_resp.status_code != 200 or len(v_resp.content) < 20_000:
-                    last_err = f"MP4 file download failed (HTTP {v_resp.status_code})."
-                    continue
-
-                # Telegram Bot API 50MB limit check -> agar bada hai toh 480p/360p try karo
-                if len(v_resp.content) >= 48_000_000:
-                    last_err = f"{fmt}p file 50MB se badi thi, chhoti quality try ki ja rahi hai."
-                    continue
-
-                video_bytes = v_resp.content
-                break
-            except Exception as exc:
-                last_err = str(exc)
-                continue
-
-        # 3. Thumbnail image download karo
-        if video_bytes and thumb_url:
-            try:
+                thumb_url = oe_data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
                 t_resp = client.get(thumb_url, timeout=20.0)
                 if t_resp.is_success and t_resp.content:
                     thumb_bytes = t_resp.content
-            except Exception:
-                pass
+        except Exception:
+            pass
 
-    if not video_bytes:
-        raise RuntimeError(f"YouTube download error: {last_err}")
+        # 2. Request MP4 download via RapidAPI (720p first, fallback 360p if > 48MB Telegram limit)
+        video_bytes = None
+        last_error = "YouTube download failed."
 
+        for quality in ("720", "360"):
+            start_resp = client.get(
+                "https://youtube-info-download-api.p.rapidapi.com/ajax/download.php",
+                headers=rapid_headers,
+                params={"format": quality, "url": watch_url},
+                timeout=30.0,
+            )
+            if not start_resp.is_success:
+                last_error = f"RapidAPI error ({start_resp.status_code}): {start_resp.text[:200]}"
+                continue
+
+            start_data = start_resp.json()
+            if not yt_title:
+                yt_title = clean_caption_text((start_data.get("info") or {}).get("title") or start_data.get("title") or "")
+
+            progress_url = (start_data.get("progress_url") or "").strip()
+            if not progress_url:
+                last_error = f"RapidAPI ne progress_url nahi diya: {start_data}"
+                continue
+
+            # Poll progress_url every 2 seconds (free, doesn't count against quota)
+            download_url = ""
+            for _ in range(45):
+                time.sleep(2)
+                p_resp = client.get(progress_url, timeout=20.0)
+                if not p_resp.is_success:
+                    continue
+                p_data = p_resp.json()
+                prog = int(p_data.get("progress") or 0)
+                success = p_data.get("success")
+
+                if prog >= 1000:
+                    if str(success) in ("1", "True", "true") and p_data.get("download_url"):
+                        download_url = p_data["download_url"]
+                    else:
+                        last_error = p_data.get("text") or "Video conversion failed on API server."
+                    break
+
+            if not download_url:
+                continue
+
+            # Check size before downloading so Telegram 50MB limit doesn't break
+            v_resp = client.get(download_url, timeout=120.0)
+            if v_resp.is_success and len(v_resp.content) > 50_000:
+                if len(v_resp.content) <= 48_000_000:
+                    video_bytes = v_resp.content
+                    break
+                else:
+                    last_error = "Video 48MB se badi hai, lower quality try kar rahe hain..."
+                    continue
+
+        if not video_bytes:
+            raise RuntimeError(last_error)
+
+    # Extract thumbnail via ffmpeg if oEmbed thumbnail failed
     if not thumb_bytes:
         ffmpeg_exe = get_ffmpeg_path()
         if ffmpeg_exe:
             with tempfile.TemporaryDirectory() as tmpdir:
                 v_path = os.path.join(tmpdir, "yt.mp4")
                 t_path = os.path.join(tmpdir, "thumb.jpg")
-                with open(v_path, "wb") as vf:
-                    vf.write(video_bytes)
+                with open(v_path, "wb") as f:
+                    f.write(video_bytes)
                 thumb_bytes = extract_video_thumbnail(ffmpeg_exe, v_path, t_path)
 
     return video_bytes, thumb_bytes, "jpg", yt_title, yt_author
@@ -656,20 +637,16 @@ def process_reel(payload: ReelRequest):
                 status_code=409,
                 detail={
                     "error": "duplicate_reel",
-                    "message": f"Yeh video pehle se '{existing_row.get('category')}' category mein saved hai.",
+                    "message": f"Yeh reel/video pehle se '{existing_row.get('category')}' category mein saved hai.",
                     "existing": existing_row,
                 },
             )
 
-        # YouTube Shorts/Videos -> RapidAPI MP4 Download -> Telegram Permanent Backup
+        # YouTube URLs -> RapidAPI MP4 Download -> Telegram Permanent Backup
         if yt_id:
-            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = (
-                download_youtube_via_rapidapi(url, yt_id)
-            )
+            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_youtube_via_rapidapi(url, yt_id)
         else:
-            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = (
-                download_reel_media(url)
-            )
+            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
 
         reel_title, category = build_manual_title_and_category(
             custom_title=payload.title,
