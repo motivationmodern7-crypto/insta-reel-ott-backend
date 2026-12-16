@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import gc
 import json
@@ -16,7 +15,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from supabase import create_client
 
@@ -40,10 +39,6 @@ YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
-PUBLIC_BACKEND_URL = os.environ.get(
-    "PUBLIC_BACKEND_URL", "https://insta-reel-ott-backend.onrender.com"
-).strip().rstrip("/")
-LIVE_POLL_INTERVAL_SECONDS = max(60, int(os.environ.get("LIVE_POLL_INTERVAL_SECONDS", "120")))
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
 ).strip()
@@ -188,7 +183,7 @@ def parse_netscape_cookies_b64(b64_str: str) -> tuple[str, dict[str, str]]:
     try:
         raw_text = base64.b64decode(b64_str).decode("utf-8", errors="ignore")
     except Exception:
-        return "", {}
+        raw_text = b64_str
 
     cookie_map: dict[str, str] = {}
     for line in raw_text.splitlines():
@@ -671,28 +666,6 @@ def _stream_upstream_bytes(file_url: str, req_headers: dict[str, str] | None = N
         client.close()
 
 
-# ==================== YOUTUBE WEBSUB (INSTANT PUSH WEBHOOK) ====================
-def subscribe_youtube_websub(channel_id: str) -> None:
-    if not channel_id or not PUBLIC_BACKEND_URL:
-        return
-    callback_url = f"{PUBLIC_BACKEND_URL}/api/webhooks/youtube"
-    topic_url = f"https://www.youtube.com/xml/feeds/videos.xml?channel_id={channel_id}"
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            client.post(
-                "https://pubsubhubbub.appspot.com/subscribe",
-                data={
-                    "hub.callback": callback_url,
-                    "hub.topic": topic_url,
-                    "hub.verify": "async",
-                    "hub.mode": "subscribe",
-                    "hub.lease_seconds": "864000",
-                },
-            )
-    except Exception as exc:
-        print(f"[YT WEBSUB SUBSCRIBE WARNING] {channel_id}: {exc}")
-
-
 # ==================== AUTO-UPLOAD FOLLOWED CREATORS HELPERS ====================
 def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
     plat = platform.strip().lower()
@@ -757,179 +730,193 @@ def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
     raise ValueError("Platform sirf 'instagram' ya 'youtube' hona chahiye.")
 
 
-def fetch_instagram_latest_reels(creator_handle: str, limit: int = 4) -> list[dict]:
+def fetch_instagram_latest_reels(creator_handle: str, limit: int = 6) -> list[dict]:
     if not IG_COOKIES_B64:
         raise RuntimeError("Instagram auto-upload ke liye Render Environment mein IG_COOKIES_B64 zaroori hai.")
 
     clean_user = creator_handle.lstrip("@").strip()
     cookie_header, cookie_map = parse_netscape_cookies_b64(IG_COOKIES_B64)
+    if not cookie_map.get("sessionid"):
+        raise RuntimeError("IG_COOKIES_B64 mein valid sessionid cookie nahi mili. Nayi cookies export karke dalein.")
+
     results: list[dict] = []
     seen_codes: set[str] = set()
-    api_error_note = ""
+    target_user_id = ""
+    api_notes: list[str] = []
 
-    if cookie_header:
-        ig_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "x-ig-app-id": "936619743392459",
-            "x-csrftoken": cookie_map.get("csrftoken", ""),
-            "x-requested-with": "XMLHttpRequest",
-            "Referer": f"https://www.instagram.com/{clean_user}/reels/",
-            "Cookie": cookie_header,
-        }
+    ig_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "x-ig-app-id": "936619743392459",
+        "x-csrftoken": cookie_map.get("csrftoken", ""),
+        "x-requested-with": "XMLHttpRequest",
+        "Referer": f"https://www.instagram.com/{clean_user}/reels/",
+        "Cookie": cookie_header,
+    }
 
+    with httpx.Client(timeout=25.0, follow_redirects=True) as client:
+        # 1. Try web_profile_info (gets user ID + profile video edges)
         try:
-            with httpx.Client(timeout=25.0, follow_redirects=True) as client:
-                prof_resp = client.get(
-                    "https://www.instagram.com/api/v1/users/web_profile_info/",
-                    params={"username": clean_user},
+            prof_resp = client.get(
+                "https://www.instagram.com/api/v1/users/web_profile_info/",
+                params={"username": clean_user},
+                headers=ig_headers,
+            )
+            if prof_resp.is_success and "application/json" in (prof_resp.headers.get("content-type") or ""):
+                prof_json = prof_resp.json()
+                if isinstance(prof_json, dict):
+                    data_obj = prof_json.get("data") if isinstance(prof_json.get("data"), dict) else {}
+                    user_obj = data_obj.get("user") if isinstance(data_obj.get("user"), dict) else {}
+                    if user_obj.get("id"):
+                        target_user_id = str(user_obj["id"]).strip()
+
+                    clips_edges = (
+                        (user_obj.get("edge_felix_video_timeline") or {}).get("edges")
+                        if isinstance(user_obj.get("edge_felix_video_timeline"), dict)
+                        else []
+                    ) or []
+                    timeline_edges = (
+                        (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges")
+                        if isinstance(user_obj.get("edge_owner_to_timeline_media"), dict)
+                        else []
+                    ) or []
+
+                    for edge in [*clips_edges, *timeline_edges]:
+                        if len(results) >= limit or not isinstance(edge, dict):
+                            continue
+                        node = edge.get("node") if isinstance(edge.get("node"), dict) else {}
+                        is_vid = bool(
+                            node.get("is_video")
+                            or node.get("product_type") == "clips"
+                            or node.get("__typename") == "GraphVideo"
+                        )
+                        code = (node.get("shortcode") or "").strip()
+                        if not is_vid or not code or code in seen_codes:
+                            continue
+                        seen_codes.add(code)
+
+                        cap_text = ""
+                        cap_edges = (
+                            (node.get("edge_media_to_caption") or {}).get("edges")
+                            if isinstance(node.get("edge_media_to_caption"), dict)
+                            else []
+                        ) or []
+                        if cap_edges and isinstance(cap_edges[0], dict):
+                            cap_node = cap_edges[0].get("node") if isinstance(cap_edges[0].get("node"), dict) else {}
+                            cap_text = clean_caption_text(cap_node.get("text") or "")
+
+                        results.append({
+                            "url": f"https://www.instagram.com/reel/{code}/",
+                            "title": cap_text,
+                        })
+            else:
+                api_notes.append(f"profile={prof_resp.status_code}")
+        except Exception as exc:
+            api_notes.append(f"profile_err={exc}")
+
+        # 2. Try feed/user/{username}/username/ (gets user pk + timeline feed videos)
+        try:
+            feed_resp = client.get(
+                f"https://www.instagram.com/api/v1/feed/user/{clean_user}/username/",
+                params={"count": "12"},
+                headers=ig_headers,
+            )
+            if feed_resp.is_success and "application/json" in (feed_resp.headers.get("content-type") or ""):
+                feed_json = feed_resp.json()
+                if isinstance(feed_json, dict):
+                    feed_user = feed_json.get("user") if isinstance(feed_json.get("user"), dict) else {}
+                    if not target_user_id and feed_user.get("pk"):
+                        target_user_id = str(feed_user["pk"]).strip()
+
+                    items = feed_json.get("items") or []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if not target_user_id and isinstance(item.get("user"), dict) and item["user"].get("pk"):
+                            target_user_id = str(item["user"]["pk"]).strip()
+
+                        if len(results) >= limit:
+                            continue
+                        is_vid = item.get("media_type") == 2 or item.get("product_type") == "clips"
+                        code = (item.get("code") or "").strip()
+                        if not is_vid or not code or code in seen_codes:
+                            continue
+                        seen_codes.add(code)
+                        cap_obj = item.get("caption") if isinstance(item.get("caption"), dict) else {}
+                        results.append({
+                            "url": f"https://www.instagram.com/reel/{code}/",
+                            "title": clean_caption_text(cap_obj.get("text") or ""),
+                        })
+            else:
+                api_notes.append(f"feed={feed_resp.status_code}")
+        except Exception as exc:
+            api_notes.append(f"feed_err={exc}")
+
+        # 3. Resolve numeric user_id via users/search if still missing
+        if not target_user_id:
+            try:
+                s_resp = client.get(
+                    "https://www.instagram.com/api/v1/users/search/",
+                    params={"q": clean_user},
                     headers=ig_headers,
                 )
-                if prof_resp.is_success and "application/json" in (prof_resp.headers.get("content-type") or ""):
-                    prof_json = prof_resp.json()
-                    if isinstance(prof_json, dict):
-                        data_obj = prof_json.get("data") if isinstance(prof_json.get("data"), dict) else {}
-                        user_obj = data_obj.get("user") if isinstance(data_obj.get("user"), dict) else {}
+                if s_resp.is_success and "application/json" in (s_resp.headers.get("content-type") or ""):
+                    s_json = s_resp.json()
+                    users_list = (s_json.get("users") if isinstance(s_json, dict) else []) or []
+                    for u in users_list:
+                        if not isinstance(u, dict):
+                            continue
+                        if (u.get("username") or "").strip().lower() == clean_user.lower() and u.get("pk"):
+                            target_user_id = str(u["pk"]).strip()
+                            break
+            except Exception as exc:
+                api_notes.append(f"search_err={exc}")
 
-                        clips_edges = (
-                            (user_obj.get("edge_felix_video_timeline") or {}).get("edges")
-                            if isinstance(user_obj.get("edge_felix_video_timeline"), dict)
-                            else []
-                        ) or []
-                        timeline_edges = (
-                            (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges")
-                            if isinstance(user_obj.get("edge_owner_to_timeline_media"), dict)
-                            else []
-                        ) or []
-
-                        for edge in [*clips_edges, *timeline_edges]:
-                            if len(results) >= limit:
-                                break
-                            if not isinstance(edge, dict):
-                                continue
-                            node = edge.get("node") if isinstance(edge.get("node"), dict) else {}
-                            is_vid = bool(
-                                node.get("is_video")
-                                or node.get("product_type") == "clips"
-                                or node.get("__typename") == "GraphVideo"
-                            )
-                            code = (node.get("shortcode") or "").strip()
-                            if not is_vid or not code or code in seen_codes:
-                                continue
-                            seen_codes.add(code)
-
-                            cap_text = ""
-                            cap_edges = (
-                                (node.get("edge_media_to_caption") or {}).get("edges")
-                                if isinstance(node.get("edge_media_to_caption"), dict)
-                                else []
-                            ) or []
-                            if cap_edges and isinstance(cap_edges[0], dict):
-                                cap_node = cap_edges[0].get("node") if isinstance(cap_edges[0].get("node"), dict) else {}
-                                cap_text = clean_caption_text(cap_node.get("text") or "")
-
-                            results.append({
-                                "url": f"https://www.instagram.com/reel/{code}/",
-                                "title": cap_text,
-                            })
+        # 4. Fetch dedicated Reels Tab (/api/v1/clips/user/) so Reels-only posts are captured
+        if target_user_id:
+            try:
+                clips_resp = client.post(
+                    "https://www.instagram.com/api/v1/clips/user/",
+                    data={
+                        "target_user_id": target_user_id,
+                        "page_size": "12",
+                        "include_feed_video": "true",
+                    },
+                    headers={
+                        **ig_headers,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                if clips_resp.is_success and "application/json" in (clips_resp.headers.get("content-type") or ""):
+                    clips_json = clips_resp.json()
+                    clip_items = (clips_json.get("items") if isinstance(clips_json, dict) else []) or []
+                    clips_found: list[dict] = []
+                    for entry in clip_items:
+                        if not isinstance(entry, dict):
+                            continue
+                        media = entry.get("media") if isinstance(entry.get("media"), dict) else entry
+                        code = (media.get("code") or "").strip()
+                        if not code or code in seen_codes:
+                            continue
+                        seen_codes.add(code)
+                        cap_obj = media.get("caption") if isinstance(media.get("caption"), dict) else {}
+                        clips_found.append({
+                            "url": f"https://www.instagram.com/reel/{code}/",
+                            "title": clean_caption_text(cap_obj.get("text") or ""),
+                        })
+                    # Prepend latest clips first so newest Reels tab uploads are prioritized
+                    results = (clips_found + results)[:limit]
                 else:
-                    api_error_note = f"IG profile API status {prof_resp.status_code}"
+                    api_notes.append(f"clips={clips_resp.status_code}")
+            except Exception as exc:
+                api_notes.append(f"clips_err={exc}")
 
-                if not results:
-                    feed_resp = client.get(
-                        f"https://www.instagram.com/api/v1/feed/user/{clean_user}/username/",
-                        params={"count": "8"},
-                        headers=ig_headers,
-                    )
-                    if feed_resp.is_success and "application/json" in (feed_resp.headers.get("content-type") or ""):
-                        feed_json = feed_resp.json()
-                        if isinstance(feed_json, dict):
-                            items = feed_json.get("items") or []
-                            for item in items:
-                                if len(results) >= limit:
-                                    break
-                                if not isinstance(item, dict):
-                                    continue
-                                is_vid = item.get("media_type") == 2 or item.get("product_type") == "clips"
-                                code = (item.get("code") or "").strip()
-                                if not is_vid or not code or code in seen_codes:
-                                    continue
-                                seen_codes.add(code)
-                                cap_obj = item.get("caption") if isinstance(item.get("caption"), dict) else {}
-                                results.append({
-                                    "url": f"https://www.instagram.com/reel/{code}/",
-                                    "title": clean_caption_text(cap_obj.get("text") or ""),
-                                })
-        except Exception as exc:
-            api_error_note = str(exc)
+    print(f"[IG SYNC] @{clean_user}: user_id={target_user_id or 'none'}, found={len(results)}, notes={api_notes}")
 
-    if results:
-        return results[:limit]
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cookie_bytes = base64.b64decode(IG_COOKIES_B64)
-        cookies_path = os.path.join(tmpdir, "cookies.txt")
-        with open(cookies_path, "wb") as cf:
-            cf.write(cookie_bytes)
-
-        for target_page in (
-            f"https://www.instagram.com/{clean_user}/reels/",
-            f"https://www.instagram.com/{clean_user}/",
-        ):
-            cmd = [
-                "yt-dlp",
-                "--playlist-end",
-                str(limit),
-                "--skip-download",
-                "--dump-json",
-                "--ignore-errors",
-                "--no-warnings",
-                "--user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-                "--cookies",
-                cookies_path,
-                target_page,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
-            for line in (proc.stdout or "").splitlines():
-                line = line.strip()
-                if not line or line == "null" or not line.startswith("{"):
-                    continue
-                try:
-                    entry = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                raw_link = (entry.get("webpage_url") or entry.get("url") or "").strip()
-                code = (entry.get("id") or "").strip()
-                if raw_link and raw_link.startswith("http"):
-                    full_url = canonicalize_ig_url(raw_link)
-                elif code:
-                    full_url = f"https://www.instagram.com/reel/{code}/"
-                else:
-                    continue
-
-                if "/reel/" not in full_url and "/p/" not in full_url:
-                    continue
-                norm_code = full_url.rstrip("/").split("/")[-1]
-                if norm_code in seen_codes:
-                    continue
-                seen_codes.add(norm_code)
-                results.append({
-                    "url": full_url,
-                    "title": clean_caption_text(entry.get("description") or entry.get("title") or ""),
-                })
-                if len(results) >= limit:
-                    break
-
-            if results:
-                break
-
-    if not results and api_error_note:
+    if not results and any("401" in n or "403" in n or "302" in n for n in api_notes):
         raise RuntimeError(
-            f"@{clean_user} ki reels scan nahi ho sakin ({api_error_note}). Check karein ki account public ho ya IG_COOKIES_B64 valid ho."
+            f"@{clean_user} scan blocked ({', '.join(api_notes)}). Instagram cookies expire ya checkpoint par hain — nayi IG_COOKIES_B64 dalein."
         )
 
     return results[:limit]
@@ -973,45 +960,12 @@ def save_single_auto_reel(
     if platform == "youtube":
         yt_id = item["video_id"]
         canonical_url = item["url"]
-        existing = (
-            supabase.table("user_reels")
-            .select("id")
-            .eq("user_id", user_uuid)
-            .in_(
-                "source_url",
-                [
-                    f"https://www.youtube.com/shorts/{yt_id}",
-                    f"https://www.youtube.com/watch?v={yt_id}",
-                    f"https://youtu.be/{yt_id}",
-                ],
-            )
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if existing:
-            return existing[0]
-
         video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_youtube_via_rapidapi(
             item["watch_url"], yt_id
         )
         final_creator = creator_handle if creator_handle.startswith("@") else detected_author
     else:
         canonical_url = canonicalize_ig_url(item["url"])
-        existing = (
-            supabase.table("user_reels")
-            .select("id")
-            .eq("user_id", user_uuid)
-            .eq("source_url", canonical_url)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if existing:
-            return existing[0]
-
         video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_reel_media(canonical_url)
         final_creator = creator_handle if creator_handle.startswith("@") else detected_author
 
@@ -1026,7 +980,7 @@ def save_single_auto_reel(
     tg_caption = (
         f"{reel_title}\n"
         f"Category: {clean_cat}\n"
-        f"Creator: {final_creator} (Live Auto-Sync)\n"
+        f"Creator: {final_creator} (Auto-Sync)\n"
         f"Source: {canonical_url}"
     )
     telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
@@ -1063,6 +1017,7 @@ def run_creators_auto_sync(
 
     raw_creators = query.execute().data
     creators = [c for c in (raw_creators or []) if isinstance(c, dict)]
+    print(f"[CREATOR SYNC] Running for {len(creators)} creator(s)...")
     if not creators:
         return {"status": "ok", "checked_creators": 0, "uploaded_count": 0, "details": []}
 
@@ -1094,7 +1049,7 @@ def run_creators_auto_sync(
 
         try:
             if platform == "instagram":
-                candidates = fetch_instagram_latest_reels(handle, limit=4)
+                candidates = fetch_instagram_latest_reels(handle, limit=6)
                 for item in candidates:
                     if uploaded_for_creator >= max_per_creator:
                         break
@@ -1128,6 +1083,7 @@ def run_creators_auto_sync(
 
         except Exception as exc:
             error_msg = str(exc)
+            print(f"[CREATOR SYNC ERROR] {handle}: {error_msg}")
 
         try:
             supabase.table("followed_creators").update({
@@ -1146,12 +1102,14 @@ def run_creators_auto_sync(
             "error": error_msg or None,
         })
 
-    return {
+    result_summary = {
         "status": "ok",
         "checked_creators": len(creators),
         "uploaded_count": total_uploaded,
         "details": details,
     }
+    print(f"[CREATOR SYNC DONE] {result_summary}")
+    return result_summary
 
 
 def _run_cron_sync_safe():
@@ -1160,119 +1118,16 @@ def _run_cron_sync_safe():
         return
     _cron_sync_running = True
     try:
-        res = run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
-        if res.get("uploaded_count", 0) > 0:
-            print(f"[LIVE SYNC UPLOADED] {res}")
+        run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
     except Exception as exc:
-        print(f"[LIVE SYNC ERROR] {exc}")
+        print(f"[CRON SYNC ERROR] {exc}")
     finally:
         _cron_sync_running = False
 
 
-async def _live_creators_watcher_loop():
-    await asyncio.sleep(10)
-    # Subscribe all active YouTube creators to instant WebSub push
-    try:
-        yt_rows = (
-            supabase.table("followed_creators")
-            .select("channel_id")
-            .eq("platform", "youtube")
-            .eq("auto_upload", True)
-            .execute()
-            .data
-            or []
-        )
-        for row in yt_rows:
-            cid = (row.get("channel_id") or "").strip()
-            if cid:
-                await asyncio.to_thread(subscribe_youtube_websub, cid)
-    except Exception:
-        pass
-
-    while True:
-        await asyncio.to_thread(_run_cron_sync_safe)
-        await asyncio.sleep(LIVE_POLL_INTERVAL_SECONDS)
-
-
-@app.on_event("startup")
-async def start_live_watcher():
-    asyncio.create_task(_live_creators_watcher_loop())
-
-
 @app.get("/")
 def health():
-    return {"status": "ok", "live_watcher": True, "interval_sec": LIVE_POLL_INTERVAL_SECONDS}
-
-
-# ==================== YOUTUBE INSTANT PUSH WEBHOOK ====================
-@app.get("/api/webhooks/youtube")
-def verify_youtube_websub(request: Request):
-    challenge = request.query_params.get("hub.challenge")
-    if challenge:
-        return PlainTextResponse(content=challenge, status_code=200)
-    return PlainTextResponse(content="ok", status_code=200)
-
-
-@app.post("/api/webhooks/youtube")
-async def receive_youtube_websub_push(request: Request, background_tasks: BackgroundTasks):
-    raw_body = await request.body()
-    if not raw_body:
-        return PlainTextResponse(content="empty", status_code=200)
-
-    try:
-        root = ET.fromstring(raw_body)
-        ns = {
-            "atom": "http://www.w3.org/2005/Atom",
-            "yt": "http://www.youtube.com/xml/schemas/2015",
-        }
-        entries = root.findall("atom:entry", ns) or root.findall(".//{http://www.w3.org/2005/Atom}entry")
-        for entry in entries:
-            vid_el = entry.find("yt:videoId", ns)
-            if vid_el is None:
-                vid_el = entry.find(".//{http://www.youtube.com/xml/schemas/2015}videoId")
-            ch_el = entry.find("yt:channelId", ns)
-            if ch_el is None:
-                ch_el = entry.find(".//{http://www.youtube.com/xml/schemas/2015}channelId")
-            title_el = entry.find("atom:title", ns)
-            if title_el is None:
-                title_el = entry.find(".//{http://www.w3.org/2005/Atom}title")
-
-            vid_id = (vid_el.text or "").strip() if vid_el is not None and vid_el.text else ""
-            ch_id = (ch_el.text or "").strip() if ch_el is not None and ch_el.text else ""
-            title_txt = clean_caption_text(title_el.text if title_el is not None and title_el.text else "")
-
-            if not vid_id or not ch_id:
-                continue
-
-            matching_creators = (
-                supabase.table("followed_creators")
-                .select("*")
-                .eq("platform", "youtube")
-                .eq("channel_id", ch_id)
-                .eq("auto_upload", True)
-                .execute()
-                .data
-                or []
-            )
-            for cr in matching_creators:
-                item = {
-                    "video_id": vid_id,
-                    "url": f"https://www.youtube.com/shorts/{vid_id}",
-                    "watch_url": f"https://www.youtube.com/watch?v={vid_id}",
-                    "title": title_txt,
-                }
-                background_tasks.add_task(
-                    save_single_auto_reel,
-                    cr["user_id"],
-                    "youtube",
-                    cr.get("creator_handle") or "@youtube_creator",
-                    normalize_category_label(cr.get("category"), "General"),
-                    item,
-                )
-    except Exception as exc:
-        print(f"[YT WEBSUB PARSE ERROR] {exc}")
-
-    return PlainTextResponse(content="accepted", status_code=200)
+    return {"status": "ok"}
 
 
 @app.get("/api/creators")
@@ -1292,7 +1147,7 @@ def list_followed_creators(user_id: str | None = None):
 
 
 @app.post("/api/creators")
-def add_followed_creator(payload: FollowedCreatorCreateRequest, background_tasks: BackgroundTasks):
+def add_followed_creator(payload: FollowedCreatorCreateRequest):
     user_uuid = resolve_user_uuid(payload.user_id)
     clean_cat = normalize_category_label(payload.category, "General")
 
@@ -1342,9 +1197,6 @@ def add_followed_creator(payload: FollowedCreatorCreateRequest, background_tasks
                 .data or []
             )
             creator_row = inserted[0]
-
-        if plat == "youtube" and channel_id and payload.auto_upload:
-            background_tasks.add_task(subscribe_youtube_websub, channel_id)
 
         sync_result = None
         if payload.sync_now and payload.auto_upload:
@@ -1418,7 +1270,7 @@ def cron_sync_all_creators(background_tasks: BackgroundTasks):
     if _cron_sync_running:
         return {"status": "already_running", "message": "Creator sync pehle se chal raha hai."}
     background_tasks.add_task(_run_cron_sync_safe)
-    return {"status": "started", "message": "Live creator sync start ho gaya hai."}
+    return {"status": "started", "message": "Background creator sync start ho gaya hai."}
 
 
 @app.post("/api/reels/process")
