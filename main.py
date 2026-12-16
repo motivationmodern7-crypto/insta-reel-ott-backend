@@ -176,6 +176,37 @@ def normalize_username(raw_user: str | None, url: str) -> str:
     return "@instagram_creator"
 
 
+def parse_netscape_cookies_b64(b64_str: str) -> tuple[str, dict[str, str]]:
+    if not b64_str:
+        return "", {}
+    try:
+        raw_text = base64.b64decode(b64_str).decode("utf-8", errors="ignore")
+    except Exception:
+        return "", {}
+
+    cookie_map: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            domain = parts[0].lower()
+            name = parts[5].strip()
+            value = parts[6].strip()
+            if "instagram.com" in domain and name:
+                cookie_map[name] = value
+        elif "=" in line and "\t" not in line:
+            for chunk in line.split(";"):
+                if "=" in chunk:
+                    k, v = chunk.split("=", 1)
+                    if k.strip():
+                        cookie_map[k.strip()] = v.strip()
+
+    cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
+    return cookie_header, cookie_map
+
+
 def get_ffmpeg_path() -> str | None:
     try:
         import imageio_ffmpeg
@@ -263,13 +294,14 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
             )
             if oe.is_success:
                 oe_data = oe.json()
-                yt_title = clean_caption_text(oe_data.get("title") or "")
-                if oe_data.get("author_name"):
-                    yt_author = normalize_username(oe_data["author_name"], url)
-                thumb_url = oe_data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
-                t_resp = client.get(thumb_url, timeout=20.0)
-                if t_resp.is_success and t_resp.content:
-                    thumb_bytes = t_resp.content
+                if isinstance(oe_data, dict):
+                    yt_title = clean_caption_text(oe_data.get("title") or "")
+                    if oe_data.get("author_name"):
+                        yt_author = normalize_username(oe_data["author_name"], url)
+                    thumb_url = oe_data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
+                    t_resp = client.get(thumb_url, timeout=20.0)
+                    if t_resp.is_success and t_resp.content:
+                        thumb_bytes = t_resp.content
         except Exception:
             pass
 
@@ -288,8 +320,13 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
                 continue
 
             start_data = start_resp.json()
+            if not isinstance(start_data, dict):
+                last_error = "RapidAPI invalid response."
+                continue
+
             if not yt_title:
-                yt_title = clean_caption_text((start_data.get("info") or {}).get("title") or start_data.get("title") or "")
+                info_block = start_data.get("info") if isinstance(start_data.get("info"), dict) else {}
+                yt_title = clean_caption_text(info_block.get("title") or start_data.get("title") or "")
 
             progress_url = (start_data.get("progress_url") or "").strip()
             if not progress_url:
@@ -303,6 +340,8 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
                 if not p_resp.is_success:
                     continue
                 p_data = p_resp.json()
+                if not isinstance(p_data, dict):
+                    continue
                 prog = int(p_data.get("progress") or 0)
                 success = p_data.get("success")
 
@@ -437,6 +476,8 @@ def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
                 try:
                     with open(fpath, "r", encoding="utf-8") as jf:
                         info = json.load(jf)
+                    if not isinstance(info, dict):
+                        info = {}
 
                     raw_uploader = (
                         info.get("uploader")
@@ -515,12 +556,19 @@ def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str |
         resp = client.post(api_url, data=data, files=files)
         payload = resp.json()
 
-    if not resp.is_success or not payload.get("ok"):
+    if not isinstance(payload, dict) or not resp.is_success or not payload.get("ok"):
         raise RuntimeError(f"Telegram upload failed: {payload}")
 
-    result = payload.get("result") or {}
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
     message_id = result["message_id"]
-    video_obj = result.get("video") or result.get("animation") or result.get("document") or {}
+    video_obj = (
+        result.get("video")
+        or result.get("animation")
+        or result.get("document")
+        or {}
+    )
+    if not isinstance(video_obj, dict):
+        video_obj = {}
     file_id = video_obj.get("file_id")
     return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id), file_id
 
@@ -568,9 +616,10 @@ def get_telegram_file_download_url(file_id: str) -> str:
     with httpx.Client(timeout=30.0) as client:
         resp = client.get(api_url, params={"file_id": file_id})
         payload = resp.json()
-    if not resp.is_success or not payload.get("ok"):
+    if not isinstance(payload, dict) or not resp.is_success or not payload.get("ok"):
         raise RuntimeError(f"Telegram getFile failed: {payload}")
-    file_path = (payload.get("result") or {}).get("file_path")
+    res_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    file_path = res_obj.get("file_path")
     if not file_path:
         raise RuntimeError("Telegram file_path missing")
     return f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
@@ -680,60 +729,188 @@ def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
     raise ValueError("Platform sirf 'instagram' ya 'youtube' hona chahiye.")
 
 
-def fetch_instagram_latest_reels(creator_handle: str, limit: int = 3) -> list[dict]:
+def fetch_instagram_latest_reels(creator_handle: str, limit: int = 4) -> list[dict]:
     if not IG_COOKIES_B64:
         raise RuntimeError("Instagram auto-upload ke liye Render Environment mein IG_COOKIES_B64 zaroori hai.")
 
     clean_user = creator_handle.lstrip("@").strip()
-    reels_page_url = f"https://www.instagram.com/{clean_user}/reels/"
+    cookie_header, cookie_map = parse_netscape_cookies_b64(IG_COOKIES_B64)
+    results: list[dict] = []
+    seen_codes: set[str] = set()
+    api_error_note = ""
 
+    # 1. Primary Method: Direct Instagram Authenticated Web Profile API
+    if cookie_header:
+        ig_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "x-ig-app-id": "936619743392459",
+            "x-csrftoken": cookie_map.get("csrftoken", ""),
+            "x-requested-with": "XMLHttpRequest",
+            "Referer": f"https://www.instagram.com/{clean_user}/reels/",
+            "Cookie": cookie_header,
+        }
+
+        try:
+            with httpx.Client(timeout=25.0, follow_redirects=True) as client:
+                prof_resp = client.get(
+                    "https://www.instagram.com/api/v1/users/web_profile_info/",
+                    params={"username": clean_user},
+                    headers=ig_headers,
+                )
+                if prof_resp.is_success and "application/json" in (prof_resp.headers.get("content-type") or ""):
+                    prof_json = prof_resp.json()
+                    if isinstance(prof_json, dict):
+                        data_obj = prof_json.get("data") if isinstance(prof_json.get("data"), dict) else {}
+                        user_obj = data_obj.get("user") if isinstance(data_obj.get("user"), dict) else {}
+
+                        clips_edges = (
+                            (user_obj.get("edge_felix_video_timeline") or {}).get("edges")
+                            if isinstance(user_obj.get("edge_felix_video_timeline"), dict)
+                            else []
+                        ) or []
+                        timeline_edges = (
+                            (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges")
+                            if isinstance(user_obj.get("edge_owner_to_timeline_media"), dict)
+                            else []
+                        ) or []
+
+                        for edge in [*clips_edges, *timeline_edges]:
+                            if len(results) >= limit:
+                                break
+                            if not isinstance(edge, dict):
+                                continue
+                            node = edge.get("node") if isinstance(edge.get("node"), dict) else {}
+                            is_vid = bool(
+                                node.get("is_video")
+                                or node.get("product_type") == "clips"
+                                or node.get("__typename") == "GraphVideo"
+                            )
+                            code = (node.get("shortcode") or "").strip()
+                            if not is_vid or not code or code in seen_codes:
+                                continue
+                            seen_codes.add(code)
+
+                            cap_text = ""
+                            cap_edges = (
+                                (node.get("edge_media_to_caption") or {}).get("edges")
+                                if isinstance(node.get("edge_media_to_caption"), dict)
+                                else []
+                            ) or []
+                            if cap_edges and isinstance(cap_edges[0], dict):
+                                cap_node = cap_edges[0].get("node") if isinstance(cap_edges[0].get("node"), dict) else {}
+                                cap_text = clean_caption_text(cap_node.get("text") or "")
+
+                            results.append({
+                                "url": f"https://www.instagram.com/reel/{code}/",
+                                "title": cap_text,
+                            })
+                else:
+                    api_error_note = f"IG profile API status {prof_resp.status_code}"
+
+                # Secondary feed endpoint if web_profile_info returned 0 clips
+                if not results:
+                    feed_resp = client.get(
+                        f"https://www.instagram.com/api/v1/feed/user/{clean_user}/username/",
+                        params={"count": "8"},
+                        headers=ig_headers,
+                    )
+                    if feed_resp.is_success and "application/json" in (feed_resp.headers.get("content-type") or ""):
+                        feed_json = feed_resp.json()
+                        if isinstance(feed_json, dict):
+                            items = feed_json.get("items") or []
+                            for item in items:
+                                if len(results) >= limit:
+                                    break
+                                if not isinstance(item, dict):
+                                    continue
+                                is_vid = item.get("media_type") == 2 or item.get("product_type") == "clips"
+                                code = (item.get("code") or "").strip()
+                                if not is_vid or not code or code in seen_codes:
+                                    continue
+                                seen_codes.add(code)
+                                cap_obj = item.get("caption") if isinstance(item.get("caption"), dict) else {}
+                                results.append({
+                                    "url": f"https://www.instagram.com/reel/{code}/",
+                                    "title": clean_caption_text(cap_obj.get("text") or ""),
+                                })
+        except Exception as exc:
+            api_error_note = str(exc)
+
+    if results:
+        return results[:limit]
+
+    # 2. Fallback Method: yt-dlp line-by-line JSON (safe against 'null' output)
     with tempfile.TemporaryDirectory() as tmpdir:
         cookie_bytes = base64.b64decode(IG_COOKIES_B64)
         cookies_path = os.path.join(tmpdir, "cookies.txt")
         with open(cookies_path, "wb") as cf:
             cf.write(cookie_bytes)
 
-        cmd = [
-            "yt-dlp",
-            "--flat-playlist",
-            "--playlist-end",
-            str(limit),
-            "--dump-single-json",
-            "--no-warnings",
-            "--user-agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "--cookies",
-            cookies_path,
-            reels_page_url,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        raw_out = (proc.stdout or "").strip()
-        if not raw_out:
-            err = (proc.stderr or "Instagram profile scan failed").strip()
-            raise RuntimeError(err[:220])
+        for target_page in (
+            f"https://www.instagram.com/{clean_user}/reels/",
+            f"https://www.instagram.com/{clean_user}/",
+        ):
+            cmd = [
+                "yt-dlp",
+                "--playlist-end",
+                str(limit),
+                "--skip-download",
+                "--dump-json",
+                "--ignore-errors",
+                "--no-warnings",
+                "--user-agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "--cookies",
+                cookies_path,
+                target_page,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if not line or line == "null" or not line.startswith("{"):
+                    continue
+                try:
+                    entry = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                raw_link = (entry.get("webpage_url") or entry.get("url") or "").strip()
+                code = (entry.get("id") or "").strip()
+                if raw_link and raw_link.startswith("http"):
+                    full_url = canonicalize_ig_url(raw_link)
+                elif code:
+                    full_url = f"https://www.instagram.com/reel/{code}/"
+                else:
+                    continue
 
-        data = json.loads(raw_out)
-        entries = data.get("entries") or []
-        results = []
-        for entry in entries:
-            if not entry:
-                continue
-            raw_link = (entry.get("webpage_url") or entry.get("url") or "").strip()
-            code = (entry.get("id") or "").strip()
-            if raw_link and raw_link.startswith("http"):
-                full_url = canonicalize_ig_url(raw_link)
-            elif code:
-                full_url = f"https://www.instagram.com/reel/{code}/"
-            else:
-                continue
-            results.append({
-                "url": full_url,
-                "title": clean_caption_text(entry.get("title") or ""),
-            })
-        return results
+                if "/reel/" not in full_url and "/p/" not in full_url:
+                    continue
+                norm_code = full_url.rstrip("/").split("/")[-1]
+                if norm_code in seen_codes:
+                    continue
+                seen_codes.add(norm_code)
+                results.append({
+                    "url": full_url,
+                    "title": clean_caption_text(entry.get("description") or entry.get("title") or ""),
+                })
+                if len(results) >= limit:
+                    break
+
+            if results:
+                break
+
+    if not results and api_error_note:
+        raise RuntimeError(
+            f"@{clean_user} ki reels scan nahi ho sakin ({api_error_note}). Check karein ki account public ho ya IG_COOKIES_B64 valid ho."
+        )
+
+    return results[:limit]
 
 
-def fetch_youtube_latest_videos(channel_id: str, limit: int = 3) -> list[dict]:
+def fetch_youtube_latest_videos(channel_id: str, limit: int = 4) -> list[dict]:
     if not channel_id:
         raise RuntimeError("YouTube channel_id missing hai.")
     rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
@@ -809,7 +986,8 @@ def save_single_auto_reel(
         "source_url": canonical_url,
     }
     res = supabase.table("user_reels").insert(row).execute()
-    return (res.data or [row])[0]
+    inserted = res.data if isinstance(res.data, list) and res.data else [row]
+    return inserted[0]
 
 
 def run_creators_auto_sync(
@@ -825,7 +1003,8 @@ def run_creators_auto_sync(
         if user_uuid:
             query = query.eq("user_id", user_uuid)
 
-    creators = query.execute().data or []
+    raw_creators = query.execute().data
+    creators = [c for c in (raw_creators or []) if isinstance(c, dict)]
     if not creators:
         return {"status": "ok", "checked_creators": 0, "uploaded_count": 0, "details": []}
 
@@ -848,7 +1027,7 @@ def run_creators_auto_sync(
         existing_urls = {
             (r.get("source_url") or "").strip().rstrip("/").lower()
             for r in (existing_res.data or [])
-            if r.get("source_url")
+            if isinstance(r, dict) and r.get("source_url")
         }
 
         uploaded_for_creator = 0
@@ -1253,7 +1432,7 @@ def auto_fetch_reel(payload: AutoFetchRequest):
         existing_urls = {
             (r.get("source_url") or "").strip().rstrip("/").lower()
             for r in (existing_res.data or [])
-            if r.get("source_url")
+            if isinstance(r, dict) and r.get("source_url")
         }
 
         with httpx.Client(timeout=60.0, follow_redirects=True) as client:
@@ -1267,7 +1446,8 @@ def auto_fetch_reel(payload: AutoFetchRequest):
                 },
             )
             search_resp.raise_for_status()
-            hits = (search_resp.json() or {}).get("hits") or []
+            s_json = search_resp.json()
+            hits = (s_json.get("hits") if isinstance(s_json, dict) else []) or []
 
             if not hits:
                 search_resp = client.get(
@@ -1280,7 +1460,8 @@ def auto_fetch_reel(payload: AutoFetchRequest):
                     },
                 )
                 search_resp.raise_for_status()
-                hits = (search_resp.json() or {}).get("hits") or []
+                s_json = search_resp.json()
+                hits = (s_json.get("hits") if isinstance(s_json, dict) else []) or []
 
             if not hits:
                 raise RuntimeError(f"'{search_query}' ke liye koi video nahi mili. Koi doosra keyword try karein.")
@@ -1294,14 +1475,16 @@ def auto_fetch_reel(payload: AutoFetchRequest):
             chosen_creator = "@pixabay_creator"
 
             for item in hits:
+                if not isinstance(item, dict):
+                    continue
                 source_url = (item.get("pageURL") or "").strip()
                 if not source_url or source_url.rstrip("/").lower() in existing_urls:
                     continue
 
-                vids = item.get("videos") or {}
+                vids = item.get("videos") if isinstance(item.get("videos"), dict) else {}
                 chosen_vid = None
                 for quality in ("medium", "small", "large", "tiny"):
-                    cand = vids.get(quality) or {}
+                    cand = vids.get(quality) if isinstance(vids.get(quality), dict) else {}
                     if cand.get("url") and (cand.get("size") or 0) < 45_000_000:
                         chosen_vid = cand
                         break
