@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import httpx
@@ -60,6 +62,26 @@ class AutoFetchRequest(BaseModel):
     category: str = "General"
     user_id: str | None = None
     keyword: str | None = None
+
+
+class FollowedCreatorCreateRequest(BaseModel):
+    platform: str
+    handle_or_url: str
+    category: str = "General"
+    auto_upload: bool = True
+    sync_now: bool = True
+    user_id: str | None = None
+
+
+class FollowedCreatorUpdateRequest(BaseModel):
+    auto_upload: bool | None = None
+    category: str | None = None
+    user_id: str | None = None
+
+
+class SyncCreatorsRequest(BaseModel):
+    user_id: str | None = None
+    creator_id: str | None = None
 
 
 def resolve_user_uuid(raw_user_id: str | None) -> str:
@@ -233,7 +255,6 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
     thumb_bytes = None
 
     with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        # 1. Fetch clean title, channel & HD thumbnail from official YouTube oEmbed
         try:
             oe = client.get(
                 "https://www.youtube.com/oembed",
@@ -252,7 +273,6 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
         except Exception:
             pass
 
-        # 2. Request MP4 download via RapidAPI (720p first, fallback 360p if > 48MB Telegram limit)
         video_bytes = None
         last_error = "YouTube download failed."
 
@@ -276,7 +296,6 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
                 last_error = f"RapidAPI ne progress_url nahi diya: {start_data}"
                 continue
 
-            # Poll progress_url every 2 seconds (free, doesn't count against quota)
             download_url = ""
             for _ in range(45):
                 time.sleep(2)
@@ -297,7 +316,6 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
             if not download_url:
                 continue
 
-            # Check size before downloading so Telegram 50MB limit doesn't break
             v_resp = client.get(download_url, timeout=120.0)
             if v_resp.is_success and len(v_resp.content) > 50_000:
                 if len(v_resp.content) <= 48_000_000:
@@ -310,7 +328,6 @@ def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | 
         if not video_bytes:
             raise RuntimeError(last_error)
 
-    # Extract thumbnail via ffmpeg if oEmbed thumbnail failed
     if not thumb_bytes:
         ffmpeg_exe = get_ffmpeg_path()
         if ffmpeg_exe:
@@ -599,9 +616,453 @@ def _stream_upstream_bytes(file_url: str, req_headers: dict[str, str] | None = N
         client.close()
 
 
+# ==================== AUTO-UPLOAD FOLLOWED CREATORS HELPERS ====================
+def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
+    plat = platform.strip().lower()
+    val = raw_input.strip()
+    if not val:
+        raise ValueError("Creator username ya URL likhein.")
+
+    if plat == "instagram":
+        handle = val
+        if "instagram.com" in val.lower():
+            parsed = urlparse(val if val.startswith("http") else f"https://{val}")
+            parts = [p for p in parsed.path.split("/") if p]
+            if not parts:
+                raise ValueError("Valid Instagram profile URL ya @username daalein.")
+            handle = parts[0]
+        clean_handle = handle.lstrip("@").split("?")[0].strip().strip("/")
+        if not clean_handle or clean_handle.lower() in {"reel", "reels", "p", "stories", "explore"}:
+            raise ValueError("Valid Instagram creator @username daalein.")
+        return f"@{clean_handle}", f"https://www.instagram.com/{clean_handle}/reels/", ""
+
+    if plat == "youtube":
+        channel_id = ""
+        m_uc = re.search(r"(UC[A-Za-z0-9_-]{22})", val)
+        if m_uc:
+            channel_id = m_uc.group(1)
+
+        if "youtube.com" in val.lower() or "youtu.be" in val.lower():
+            target_url = val if val.startswith("http") else f"https://{val}"
+            parsed = urlparse(target_url)
+            parts = [p for p in parsed.path.split("/") if p]
+            handle = parts[0] if parts else "youtube_creator"
+        else:
+            clean_h = val.lstrip("@").strip()
+            handle = f"@{clean_h}"
+            target_url = f"https://www.youtube.com/{handle}"
+
+        if not channel_id:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+                resp = client.get(target_url, headers=headers)
+                if resp.is_success:
+                    html = resp.text
+                    id_match = re.search(
+                        r'(?:"channelId"|"externalId"|data-channel-external-id)\s*[:=]\s*"(UC[A-Za-z0-9_-]{22})"',
+                        html,
+                    )
+                    if id_match:
+                        channel_id = id_match.group(1)
+                    title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html)
+                    if title_match and not handle.startswith("@"):
+                        handle = title_match.group(1).strip()
+
+        if not channel_id:
+            raise ValueError("YouTube channel nahi mila. Sahi @handle ya channel link check karein.")
+
+        display_handle = handle if handle.startswith("@") else f"@{re.sub(r'[^a-zA-Z0-9_.-]', '', handle)}"
+        return display_handle, f"https://www.youtube.com/channel/{channel_id}/shorts", channel_id
+
+    raise ValueError("Platform sirf 'instagram' ya 'youtube' hona chahiye.")
+
+
+def fetch_instagram_latest_reels(creator_handle: str, limit: int = 3) -> list[dict]:
+    if not IG_COOKIES_B64:
+        raise RuntimeError("Instagram auto-upload ke liye Render Environment mein IG_COOKIES_B64 zaroori hai.")
+
+    clean_user = creator_handle.lstrip("@").strip()
+    reels_page_url = f"https://www.instagram.com/{clean_user}/reels/"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cookie_bytes = base64.b64decode(IG_COOKIES_B64)
+        cookies_path = os.path.join(tmpdir, "cookies.txt")
+        with open(cookies_path, "wb") as cf:
+            cf.write(cookie_bytes)
+
+        cmd = [
+            "yt-dlp",
+            "--flat-playlist",
+            "--playlist-end",
+            str(limit),
+            "--dump-single-json",
+            "--no-warnings",
+            "--user-agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "--cookies",
+            cookies_path,
+            reels_page_url,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        raw_out = (proc.stdout or "").strip()
+        if not raw_out:
+            err = (proc.stderr or "Instagram profile scan failed").strip()
+            raise RuntimeError(err[:220])
+
+        data = json.loads(raw_out)
+        entries = data.get("entries") or []
+        results = []
+        for entry in entries:
+            if not entry:
+                continue
+            raw_link = (entry.get("webpage_url") or entry.get("url") or "").strip()
+            code = (entry.get("id") or "").strip()
+            if raw_link and raw_link.startswith("http"):
+                full_url = canonicalize_ig_url(raw_link)
+            elif code:
+                full_url = f"https://www.instagram.com/reel/{code}/"
+            else:
+                continue
+            results.append({
+                "url": full_url,
+                "title": clean_caption_text(entry.get("title") or ""),
+            })
+        return results
+
+
+def fetch_youtube_latest_videos(channel_id: str, limit: int = 3) -> list[dict]:
+    if not channel_id:
+        raise RuntimeError("YouTube channel_id missing hai.")
+    rss_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+        resp = client.get(rss_url)
+        resp.raise_for_status()
+
+    root = ET.fromstring(resp.text)
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "yt": "http://www.youtube.com/xml/schemas/2015",
+    }
+    items = []
+    for entry in root.findall("atom:entry", ns)[:limit]:
+        vid_el = entry.find("yt:videoId", ns)
+        title_el = entry.find("atom:title", ns)
+        if vid_el is not None and vid_el.text:
+            vid_id = vid_el.text.strip()
+            items.append({
+                "video_id": vid_id,
+                "url": f"https://www.youtube.com/shorts/{vid_id}",
+                "watch_url": f"https://www.youtube.com/watch?v={vid_id}",
+                "title": clean_caption_text(title_el.text if title_el is not None else ""),
+            })
+    return items
+
+
+def save_single_auto_reel(
+    user_uuid: str,
+    platform: str,
+    creator_handle: str,
+    category: str,
+    item: dict,
+) -> dict:
+    if platform == "youtube":
+        yt_id = item["video_id"]
+        canonical_url = item["url"]
+        video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_youtube_via_rapidapi(
+            item["watch_url"], yt_id
+        )
+        final_creator = creator_handle if creator_handle.startswith("@") else detected_author
+    else:
+        canonical_url = canonicalize_ig_url(item["url"])
+        video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_reel_media(canonical_url)
+        final_creator = creator_handle if creator_handle.startswith("@") else detected_author
+
+    reel_title, clean_cat = build_manual_title_and_category(
+        custom_title=item.get("title") or None,
+        custom_category=category,
+        context_text=caption_context,
+        ig_username=final_creator,
+    )
+    thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+
+    tg_caption = (
+        f"{reel_title}\n"
+        f"Category: {clean_cat}\n"
+        f"Creator: {final_creator} (Auto-Sync)\n"
+        f"Source: {canonical_url}"
+    )
+    telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
+    del video_bytes, thumb_bytes
+    gc.collect()
+
+    row = {
+        "user_id": user_uuid,
+        "video_url": telegram_link,
+        "tg_file_id": tg_file_id,
+        "thumbnail_url": thumbnail_url,
+        "ai_title": reel_title,
+        "category": clean_cat,
+        "ig_username": final_creator,
+        "source_url": canonical_url,
+    }
+    res = supabase.table("user_reels").insert(row).execute()
+    return (res.data or [row])[0]
+
+
+def run_creators_auto_sync(
+    user_uuid: str | None = None,
+    creator_id: str | None = None,
+    max_per_creator: int = 2,
+) -> dict:
+    query = supabase.table("followed_creators").select("*")
+    if creator_id:
+        query = query.eq("id", creator_id)
+    else:
+        query = query.eq("auto_upload", True)
+        if user_uuid:
+            query = query.eq("user_id", user_uuid)
+
+    creators = query.execute().data or []
+    if not creators:
+        return {"status": "ok", "checked_creators": 0, "uploaded_count": 0, "details": []}
+
+    total_uploaded = 0
+    details = []
+
+    for creator in creators:
+        c_id = creator["id"]
+        c_user = creator["user_id"]
+        platform = (creator.get("platform") or "").lower()
+        handle = creator.get("creator_handle") or "@creator"
+        category = normalize_category_label(creator.get("category"), "General")
+
+        existing_res = (
+            supabase.table("user_reels")
+            .select("source_url")
+            .eq("user_id", c_user)
+            .execute()
+        )
+        existing_urls = {
+            (r.get("source_url") or "").strip().rstrip("/").lower()
+            for r in (existing_res.data or [])
+            if r.get("source_url")
+        }
+
+        uploaded_for_creator = 0
+        latest_title_saved = creator.get("last_synced_title") or ""
+        error_msg = ""
+
+        try:
+            if platform == "instagram":
+                candidates = fetch_instagram_latest_reels(handle, limit=4)
+                for item in candidates:
+                    if uploaded_for_creator >= max_per_creator:
+                        break
+                    norm = item["url"].strip().rstrip("/").lower()
+                    if norm in existing_urls:
+                        continue
+                    saved_row = save_single_auto_reel(c_user, "instagram", handle, category, item)
+                    existing_urls.add(norm)
+                    uploaded_for_creator += 1
+                    total_uploaded += 1
+                    latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+
+            elif platform == "youtube":
+                candidates = fetch_youtube_latest_videos(creator.get("channel_id") or "", limit=4)
+                for item in candidates:
+                    if uploaded_for_creator >= max_per_creator:
+                        break
+                    vid_id = item["video_id"]
+                    yt_variants = {
+                        f"https://www.youtube.com/shorts/{vid_id}".lower(),
+                        f"https://www.youtube.com/watch?v={vid_id}".lower(),
+                        f"https://youtu.be/{vid_id}".lower(),
+                    }
+                    if any(v in existing_urls for v in yt_variants):
+                        continue
+                    saved_row = save_single_auto_reel(c_user, "youtube", handle, category, item)
+                    existing_urls.update(yt_variants)
+                    uploaded_for_creator += 1
+                    total_uploaded += 1
+                    latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+
+        except Exception as exc:
+            error_msg = str(exc)
+
+        try:
+            supabase.table("followed_creators").update({
+                "last_checked_at": datetime.now(timezone.utc).isoformat(),
+                "last_synced_title": latest_title_saved,
+            }).eq("id", c_id).execute()
+        except Exception:
+            pass
+
+        details.append({
+            "id": c_id,
+            "platform": platform,
+            "creator_handle": handle,
+            "category": category,
+            "uploaded": uploaded_for_creator,
+            "error": error_msg or None,
+        })
+
+    return {
+        "status": "ok",
+        "checked_creators": len(creators),
+        "uploaded_count": total_uploaded,
+        "details": details,
+    }
+
+
 @app.get("/")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/creators")
+def list_followed_creators(user_id: str | None = None):
+    user_uuid = resolve_user_uuid(user_id)
+    try:
+        res = (
+            supabase.table("followed_creators")
+            .select("*")
+            .eq("user_id", user_uuid)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return {"status": "ok", "data": res.data or []}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Creators fetch failed: {str(e)}")
+
+
+@app.post("/api/creators")
+def add_followed_creator(payload: FollowedCreatorCreateRequest):
+    user_uuid = resolve_user_uuid(payload.user_id)
+    clean_cat = normalize_category_label(payload.category, "General")
+
+    try:
+        handle, creator_url, channel_id = parse_creator_input(payload.platform, payload.handle_or_url)
+        plat = payload.platform.strip().lower()
+
+        existing = (
+            supabase.table("followed_creators")
+            .select("*")
+            .eq("user_id", user_uuid)
+            .eq("platform", plat)
+            .ilike("creator_handle", handle)
+            .limit(1)
+            .execute()
+            .data or []
+        )
+
+        if existing:
+            row_id = existing[0]["id"]
+            updated = (
+                supabase.table("followed_creators")
+                .update({
+                    "category": clean_cat,
+                    "auto_upload": payload.auto_upload,
+                    "creator_url": creator_url,
+                    "channel_id": channel_id or existing[0].get("channel_id") or "",
+                })
+                .eq("id", row_id)
+                .execute()
+                .data or existing
+            )
+            creator_row = updated[0]
+        else:
+            inserted = (
+                supabase.table("followed_creators")
+                .insert({
+                    "user_id": user_uuid,
+                    "platform": plat,
+                    "creator_handle": handle,
+                    "creator_url": creator_url,
+                    "channel_id": channel_id,
+                    "category": clean_cat,
+                    "auto_upload": payload.auto_upload,
+                })
+                .execute()
+                .data or []
+            )
+            creator_row = inserted[0]
+
+        sync_result = None
+        if payload.sync_now and payload.auto_upload:
+            sync_result = run_creators_auto_sync(
+                user_uuid=user_uuid,
+                creator_id=creator_row["id"],
+                max_per_creator=1,
+            )
+
+        return {
+            "status": "ok",
+            "creator": creator_row,
+            "sync": sync_result,
+        }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Creator save failed: {str(e)}")
+
+
+@app.patch("/api/creators/{creator_id}")
+def update_followed_creator(creator_id: str, payload: FollowedCreatorUpdateRequest):
+    updates = {}
+    if payload.auto_upload is not None:
+        updates["auto_upload"] = bool(payload.auto_upload)
+    if payload.category is not None:
+        clean_cat = normalize_category_label(payload.category, "")
+        if not clean_cat:
+            raise HTTPException(status_code=400, detail="Category empty nahi ho sakti.")
+        updates["category"] = clean_cat
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="Koi update field nahi diya gaya.")
+
+    try:
+        res = (
+            supabase.table("followed_creators")
+            .update(updates)
+            .eq("id", creator_id)
+            .execute()
+        )
+        return {"status": "ok", "data": res.data or []}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Creator update failed: {str(e)}")
+
+
+@app.delete("/api/creators/{creator_id}")
+def delete_followed_creator(creator_id: str, user_id: str | None = None):
+    try:
+        supabase.table("followed_creators").delete().eq("id", creator_id).execute()
+        return {"status": "ok", "deleted_id": creator_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Creator delete failed: {str(e)}")
+
+
+@app.post("/api/creators/sync")
+def sync_creators_endpoint(payload: SyncCreatorsRequest):
+    user_uuid = resolve_user_uuid(payload.user_id) if not payload.creator_id else None
+    try:
+        return run_creators_auto_sync(
+            user_uuid=user_uuid,
+            creator_id=payload.creator_id,
+            max_per_creator=2,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Auto-sync failed: {str(e)}")
+
+
+@app.api_route("/api/cron/sync-creators", methods=["GET", "POST"])
+def cron_sync_all_creators():
+    try:
+        return run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Cron sync failed: {str(e)}")
 
 
 @app.post("/api/reels/process")
@@ -642,7 +1103,6 @@ def process_reel(payload: ReelRequest):
                 },
             )
 
-        # YouTube URLs -> RapidAPI MP4 Download -> Telegram Permanent Backup
         if yt_id:
             video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_youtube_via_rapidapi(url, yt_id)
         else:
