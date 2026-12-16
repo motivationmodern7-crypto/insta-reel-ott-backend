@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -44,6 +44,7 @@ DEFAULT_USER_UUID = os.environ.get(
 ).strip()
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+_cron_sync_running = False
 
 
 class ReelRequest(BaseModel):
@@ -739,7 +740,6 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 4) -> list[di
     seen_codes: set[str] = set()
     api_error_note = ""
 
-    # 1. Primary Method: Direct Instagram Authenticated Web Profile API
     if cookie_header:
         ig_headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -809,7 +809,6 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 4) -> list[di
                 else:
                     api_error_note = f"IG profile API status {prof_resp.status_code}"
 
-                # Secondary feed endpoint if web_profile_info returned 0 clips
                 if not results:
                     feed_resp = client.get(
                         f"https://www.instagram.com/api/v1/feed/user/{clean_user}/username/",
@@ -841,7 +840,6 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 4) -> list[di
     if results:
         return results[:limit]
 
-    # 2. Fallback Method: yt-dlp line-by-line JSON (safe against 'null' output)
     with tempfile.TemporaryDirectory() as tmpdir:
         cookie_bytes = base64.b64decode(IG_COOKIES_B64)
         cookies_path = os.path.join(tmpdir, "cookies.txt")
@@ -1096,6 +1094,20 @@ def run_creators_auto_sync(
     }
 
 
+def _run_cron_sync_safe():
+    global _cron_sync_running
+    if _cron_sync_running:
+        return
+    _cron_sync_running = True
+    try:
+        res = run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
+        print(f"[CRON SYNC DONE] {res}")
+    except Exception as exc:
+        print(f"[CRON SYNC ERROR] {exc}")
+    finally:
+        _cron_sync_running = False
+
+
 @app.get("/")
 def health():
     return {"status": "ok"}
@@ -1237,11 +1249,11 @@ def sync_creators_endpoint(payload: SyncCreatorsRequest):
 
 
 @app.api_route("/api/cron/sync-creators", methods=["GET", "POST"])
-def cron_sync_all_creators():
-    try:
-        return run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Cron sync failed: {str(e)}")
+def cron_sync_all_creators(background_tasks: BackgroundTasks):
+    if _cron_sync_running:
+        return {"status": "already_running", "message": "Creator sync pehle se chal raha hai."}
+    background_tasks.add_task(_run_cron_sync_safe)
+    return {"status": "started", "message": "Background creator sync start ho gaya hai."}
 
 
 @app.post("/api/reels/process")
