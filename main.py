@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import gc
 import json
@@ -15,7 +16,7 @@ from urllib.parse import urlparse
 import httpx
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 from supabase import create_client
 
@@ -39,6 +40,10 @@ YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
 RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
+PUBLIC_BACKEND_URL = os.environ.get(
+    "PUBLIC_BACKEND_URL", "https://insta-reel-ott-backend.onrender.com"
+).strip().rstrip("/")
+LIVE_POLL_INTERVAL_SECONDS = max(60, int(os.environ.get("LIVE_POLL_INTERVAL_SECONDS", "120")))
 DEFAULT_USER_UUID = os.environ.get(
     "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
 ).strip()
@@ -666,6 +671,28 @@ def _stream_upstream_bytes(file_url: str, req_headers: dict[str, str] | None = N
         client.close()
 
 
+# ==================== YOUTUBE WEBSUB (INSTANT PUSH WEBHOOK) ====================
+def subscribe_youtube_websub(channel_id: str) -> None:
+    if not channel_id or not PUBLIC_BACKEND_URL:
+        return
+    callback_url = f"{PUBLIC_BACKEND_URL}/api/webhooks/youtube"
+    topic_url = f"https://www.youtube.com/xml/feeds/videos.xml?channel_id={channel_id}"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            client.post(
+                "https://pubsubhubbub.appspot.com/subscribe",
+                data={
+                    "hub.callback": callback_url,
+                    "hub.topic": topic_url,
+                    "hub.verify": "async",
+                    "hub.mode": "subscribe",
+                    "hub.lease_seconds": "864000",
+                },
+            )
+    except Exception as exc:
+        print(f"[YT WEBSUB SUBSCRIBE WARNING] {channel_id}: {exc}")
+
+
 # ==================== AUTO-UPLOAD FOLLOWED CREATORS HELPERS ====================
 def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
     plat = platform.strip().lower()
@@ -946,12 +973,45 @@ def save_single_auto_reel(
     if platform == "youtube":
         yt_id = item["video_id"]
         canonical_url = item["url"]
+        existing = (
+            supabase.table("user_reels")
+            .select("id")
+            .eq("user_id", user_uuid)
+            .in_(
+                "source_url",
+                [
+                    f"https://www.youtube.com/shorts/{yt_id}",
+                    f"https://www.youtube.com/watch?v={yt_id}",
+                    f"https://youtu.be/{yt_id}",
+                ],
+            )
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if existing:
+            return existing[0]
+
         video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_youtube_via_rapidapi(
             item["watch_url"], yt_id
         )
         final_creator = creator_handle if creator_handle.startswith("@") else detected_author
     else:
         canonical_url = canonicalize_ig_url(item["url"])
+        existing = (
+            supabase.table("user_reels")
+            .select("id")
+            .eq("user_id", user_uuid)
+            .eq("source_url", canonical_url)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if existing:
+            return existing[0]
+
         video_bytes, thumb_bytes, thumb_ext, caption_context, detected_author = download_reel_media(canonical_url)
         final_creator = creator_handle if creator_handle.startswith("@") else detected_author
 
@@ -966,7 +1026,7 @@ def save_single_auto_reel(
     tg_caption = (
         f"{reel_title}\n"
         f"Category: {clean_cat}\n"
-        f"Creator: {final_creator} (Auto-Sync)\n"
+        f"Creator: {final_creator} (Live Auto-Sync)\n"
         f"Source: {canonical_url}"
     )
     telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
@@ -1101,16 +1161,118 @@ def _run_cron_sync_safe():
     _cron_sync_running = True
     try:
         res = run_creators_auto_sync(user_uuid=None, creator_id=None, max_per_creator=2)
-        print(f"[CRON SYNC DONE] {res}")
+        if res.get("uploaded_count", 0) > 0:
+            print(f"[LIVE SYNC UPLOADED] {res}")
     except Exception as exc:
-        print(f"[CRON SYNC ERROR] {exc}")
+        print(f"[LIVE SYNC ERROR] {exc}")
     finally:
         _cron_sync_running = False
 
 
+async def _live_creators_watcher_loop():
+    await asyncio.sleep(10)
+    # Subscribe all active YouTube creators to instant WebSub push
+    try:
+        yt_rows = (
+            supabase.table("followed_creators")
+            .select("channel_id")
+            .eq("platform", "youtube")
+            .eq("auto_upload", True)
+            .execute()
+            .data
+            or []
+        )
+        for row in yt_rows:
+            cid = (row.get("channel_id") or "").strip()
+            if cid:
+                await asyncio.to_thread(subscribe_youtube_websub, cid)
+    except Exception:
+        pass
+
+    while True:
+        await asyncio.to_thread(_run_cron_sync_safe)
+        await asyncio.sleep(LIVE_POLL_INTERVAL_SECONDS)
+
+
+@app.on_event("startup")
+async def start_live_watcher():
+    asyncio.create_task(_live_creators_watcher_loop())
+
+
 @app.get("/")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "live_watcher": True, "interval_sec": LIVE_POLL_INTERVAL_SECONDS}
+
+
+# ==================== YOUTUBE INSTANT PUSH WEBHOOK ====================
+@app.get("/api/webhooks/youtube")
+def verify_youtube_websub(request: Request):
+    challenge = request.query_params.get("hub.challenge")
+    if challenge:
+        return PlainTextResponse(content=challenge, status_code=200)
+    return PlainTextResponse(content="ok", status_code=200)
+
+
+@app.post("/api/webhooks/youtube")
+async def receive_youtube_websub_push(request: Request, background_tasks: BackgroundTasks):
+    raw_body = await request.body()
+    if not raw_body:
+        return PlainTextResponse(content="empty", status_code=200)
+
+    try:
+        root = ET.fromstring(raw_body)
+        ns = {
+            "atom": "http://www.w3.org/2005/Atom",
+            "yt": "http://www.youtube.com/xml/schemas/2015",
+        }
+        entries = root.findall("atom:entry", ns) or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+        for entry in entries:
+            vid_el = entry.find("yt:videoId", ns)
+            if vid_el is None:
+                vid_el = entry.find(".//{http://www.youtube.com/xml/schemas/2015}videoId")
+            ch_el = entry.find("yt:channelId", ns)
+            if ch_el is None:
+                ch_el = entry.find(".//{http://www.youtube.com/xml/schemas/2015}channelId")
+            title_el = entry.find("atom:title", ns)
+            if title_el is None:
+                title_el = entry.find(".//{http://www.w3.org/2005/Atom}title")
+
+            vid_id = (vid_el.text or "").strip() if vid_el is not None and vid_el.text else ""
+            ch_id = (ch_el.text or "").strip() if ch_el is not None and ch_el.text else ""
+            title_txt = clean_caption_text(title_el.text if title_el is not None and title_el.text else "")
+
+            if not vid_id or not ch_id:
+                continue
+
+            matching_creators = (
+                supabase.table("followed_creators")
+                .select("*")
+                .eq("platform", "youtube")
+                .eq("channel_id", ch_id)
+                .eq("auto_upload", True)
+                .execute()
+                .data
+                or []
+            )
+            for cr in matching_creators:
+                item = {
+                    "video_id": vid_id,
+                    "url": f"https://www.youtube.com/shorts/{vid_id}",
+                    "watch_url": f"https://www.youtube.com/watch?v={vid_id}",
+                    "title": title_txt,
+                }
+                background_tasks.add_task(
+                    save_single_auto_reel,
+                    cr["user_id"],
+                    "youtube",
+                    cr.get("creator_handle") or "@youtube_creator",
+                    normalize_category_label(cr.get("category"), "General"),
+                    item,
+                )
+    except Exception as exc:
+        print(f"[YT WEBSUB PARSE ERROR] {exc}")
+
+    return PlainTextResponse(content="accepted", status_code=200)
 
 
 @app.get("/api/creators")
@@ -1130,7 +1292,7 @@ def list_followed_creators(user_id: str | None = None):
 
 
 @app.post("/api/creators")
-def add_followed_creator(payload: FollowedCreatorCreateRequest):
+def add_followed_creator(payload: FollowedCreatorCreateRequest, background_tasks: BackgroundTasks):
     user_uuid = resolve_user_uuid(payload.user_id)
     clean_cat = normalize_category_label(payload.category, "General")
 
@@ -1180,6 +1342,9 @@ def add_followed_creator(payload: FollowedCreatorCreateRequest):
                 .data or []
             )
             creator_row = inserted[0]
+
+        if plat == "youtube" and channel_id and payload.auto_upload:
+            background_tasks.add_task(subscribe_youtube_websub, channel_id)
 
         sync_result = None
         if payload.sync_now and payload.auto_upload:
@@ -1253,7 +1418,7 @@ def cron_sync_all_creators(background_tasks: BackgroundTasks):
     if _cron_sync_running:
         return {"status": "already_running", "message": "Creator sync pehle se chal raha hai."}
     background_tasks.add_task(_run_cron_sync_safe)
-    return {"status": "started", "message": "Background creator sync start ho gaya hai."}
+    return {"status": "started", "message": "Live creator sync start ho gaya hai."}
 
 
 @app.post("/api/reels/process")
