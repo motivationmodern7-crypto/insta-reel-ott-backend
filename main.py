@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -44,6 +45,7 @@ DEFAULT_USER_UUID = os.environ.get(
 ).strip()
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+_sync_lock = threading.Lock()
 _cron_sync_running = False
 
 
@@ -730,7 +732,38 @@ def parse_creator_input(platform: str, raw_input: str) -> tuple[str, str, str]:
     raise ValueError("Platform sirf 'instagram' ya 'youtube' hona chahiye.")
 
 
-def fetch_instagram_latest_reels(creator_handle: str, limit: int = 6) -> list[dict]:
+def _extract_media_items_from_list(raw_items: list, seen_codes: set[str], limit: int) -> list[dict]:
+    found: list[dict] = []
+    for entry in raw_items or []:
+        if len(found) >= limit or not isinstance(entry, dict):
+            continue
+        media = entry.get("media") if isinstance(entry.get("media"), dict) else entry
+        code = (media.get("code") or media.get("shortcode") or "").strip()
+        if not code or code in seen_codes:
+            continue
+        is_vid = bool(
+            media.get("media_type") == 2
+            or media.get("product_type") == "clips"
+            or media.get("is_video")
+            or "video_versions" in media
+            or "media" in entry
+        )
+        if not is_vid:
+            continue
+        seen_codes.add(code)
+        cap_obj = media.get("caption") if isinstance(media.get("caption"), dict) else {}
+        found.append({
+            "url": f"https://www.instagram.com/reel/{code}/",
+            "title": clean_caption_text(cap_obj.get("text") or ""),
+        })
+    return found
+
+
+def fetch_instagram_latest_reels(
+    creator_handle: str,
+    cached_user_id: str = "",
+    limit: int = 6,
+) -> tuple[list[dict], str]:
     if not IG_COOKIES_B64:
         raise RuntimeError("Instagram auto-upload ke liye Render Environment mein IG_COOKIES_B64 zaroori hai.")
 
@@ -741,10 +774,19 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 6) -> list[di
 
     results: list[dict] = []
     seen_codes: set[str] = set()
-    target_user_id = ""
+    target_user_id = cached_user_id.strip() if cached_user_id and cached_user_id.strip().isdigit() else ""
     api_notes: list[str] = []
 
-    ig_headers = {
+    mobile_headers = {
+        "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; SM-G991B; o1s; exynos2100; en_US; 458229258)",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "x-ig-app-id": "936619743392459",
+        "x-csrftoken": cookie_map.get("csrftoken", ""),
+        "Cookie": cookie_header,
+    }
+
+    web_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
@@ -756,161 +798,115 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 6) -> list[di
     }
 
     with httpx.Client(timeout=25.0, follow_redirects=True) as client:
-        # 1. Try web_profile_info (gets user ID + profile video edges)
-        try:
-            prof_resp = client.get(
-                "https://www.instagram.com/api/v1/users/web_profile_info/",
-                params={"username": clean_user},
-                headers=ig_headers,
-            )
-            if prof_resp.is_success and "application/json" in (prof_resp.headers.get("content-type") or ""):
-                prof_json = prof_resp.json()
-                if isinstance(prof_json, dict):
-                    data_obj = prof_json.get("data") if isinstance(prof_json.get("data"), dict) else {}
-                    user_obj = data_obj.get("user") if isinstance(data_obj.get("user"), dict) else {}
-                    if user_obj.get("id"):
-                        target_user_id = str(user_obj["id"]).strip()
-
-                    clips_edges = (
-                        (user_obj.get("edge_felix_video_timeline") or {}).get("edges")
-                        if isinstance(user_obj.get("edge_felix_video_timeline"), dict)
-                        else []
-                    ) or []
-                    timeline_edges = (
-                        (user_obj.get("edge_owner_to_timeline_media") or {}).get("edges")
-                        if isinstance(user_obj.get("edge_owner_to_timeline_media"), dict)
-                        else []
-                    ) or []
-
-                    for edge in [*clips_edges, *timeline_edges]:
-                        if len(results) >= limit or not isinstance(edge, dict):
-                            continue
-                        node = edge.get("node") if isinstance(edge.get("node"), dict) else {}
-                        is_vid = bool(
-                            node.get("is_video")
-                            or node.get("product_type") == "clips"
-                            or node.get("__typename") == "GraphVideo"
-                        )
-                        code = (node.get("shortcode") or "").strip()
-                        if not is_vid or not code or code in seen_codes:
-                            continue
-                        seen_codes.add(code)
-
-                        cap_text = ""
-                        cap_edges = (
-                            (node.get("edge_media_to_caption") or {}).get("edges")
-                            if isinstance(node.get("edge_media_to_caption"), dict)
-                            else []
-                        ) or []
-                        if cap_edges and isinstance(cap_edges[0], dict):
-                            cap_node = cap_edges[0].get("node") if isinstance(cap_edges[0].get("node"), dict) else {}
-                            cap_text = clean_caption_text(cap_node.get("text") or "")
-
-                        results.append({
-                            "url": f"https://www.instagram.com/reel/{code}/",
-                            "title": cap_text,
-                        })
-            else:
-                api_notes.append(f"profile={prof_resp.status_code}")
-        except Exception as exc:
-            api_notes.append(f"profile_err={exc}")
-
-        # 2. Try feed/user/{username}/username/ (gets user pk + timeline feed videos)
-        try:
-            feed_resp = client.get(
-                f"https://www.instagram.com/api/v1/feed/user/{clean_user}/username/",
-                params={"count": "12"},
-                headers=ig_headers,
-            )
-            if feed_resp.is_success and "application/json" in (feed_resp.headers.get("content-type") or ""):
-                feed_json = feed_resp.json()
-                if isinstance(feed_json, dict):
-                    feed_user = feed_json.get("user") if isinstance(feed_json.get("user"), dict) else {}
-                    if not target_user_id and feed_user.get("pk"):
-                        target_user_id = str(feed_user["pk"]).strip()
-
-                    items = feed_json.get("items") or []
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        if not target_user_id and isinstance(item.get("user"), dict) and item["user"].get("pk"):
-                            target_user_id = str(item["user"]["pk"]).strip()
-
-                        if len(results) >= limit:
-                            continue
-                        is_vid = item.get("media_type") == 2 or item.get("product_type") == "clips"
-                        code = (item.get("code") or "").strip()
-                        if not is_vid or not code or code in seen_codes:
-                            continue
-                        seen_codes.add(code)
-                        cap_obj = item.get("caption") if isinstance(item.get("caption"), dict) else {}
-                        results.append({
-                            "url": f"https://www.instagram.com/reel/{code}/",
-                            "title": clean_caption_text(cap_obj.get("text") or ""),
-                        })
-            else:
-                api_notes.append(f"feed={feed_resp.status_code}")
-        except Exception as exc:
-            api_notes.append(f"feed_err={exc}")
-
-        # 3. Resolve numeric user_id via users/search if still missing
+        # Step A: Resolve numeric user_id if not cached yet
         if not target_user_id:
+            # 1. Mobile API web_profile_info (bypasses www 429 bucket)
+            try:
+                m_prof = client.get(
+                    "https://i.instagram.com/api/v1/users/web_profile_info/",
+                    params={"username": clean_user},
+                    headers=mobile_headers,
+                )
+                if m_prof.is_success and "application/json" in (m_prof.headers.get("content-type") or ""):
+                    p_json = m_prof.json()
+                    if isinstance(p_json, dict):
+                        u_obj = ((p_json.get("data") or {}).get("user") or {})
+                        if isinstance(u_obj, dict) and u_obj.get("id"):
+                            target_user_id = str(u_obj["id"]).strip()
+                else:
+                    api_notes.append(f"m_prof={m_prof.status_code}")
+            except Exception as exc:
+                api_notes.append(f"m_prof_err={exc}")
+
+        if not target_user_id:
+            # 2. Web topsearch API
             try:
                 s_resp = client.get(
-                    "https://www.instagram.com/api/v1/users/search/",
-                    params={"q": clean_user},
-                    headers=ig_headers,
+                    "https://www.instagram.com/api/v1/web/search/topsearch/",
+                    params={"context": "blended", "query": clean_user},
+                    headers=web_headers,
                 )
                 if s_resp.is_success and "application/json" in (s_resp.headers.get("content-type") or ""):
                     s_json = s_resp.json()
-                    users_list = (s_json.get("users") if isinstance(s_json, dict) else []) or []
-                    for u in users_list:
-                        if not isinstance(u, dict):
-                            continue
-                        if (u.get("username") or "").strip().lower() == clean_user.lower() and u.get("pk"):
+                    users_arr = (s_json.get("users") if isinstance(s_json, dict) else []) or []
+                    for entry in users_arr:
+                        u = entry.get("user") if isinstance(entry, dict) else None
+                        if isinstance(u, dict) and (u.get("username") or "").strip().lower() == clean_user.lower() and u.get("pk"):
                             target_user_id = str(u["pk"]).strip()
                             break
+                else:
+                    api_notes.append(f"topsearch={s_resp.status_code}")
             except Exception as exc:
                 api_notes.append(f"search_err={exc}")
 
-        # 4. Fetch dedicated Reels Tab (/api/v1/clips/user/) so Reels-only posts are captured
+        if not target_user_id:
+            # 3. Profile HTML page scrape for profile_id
+            try:
+                html_resp = client.get(
+                    f"https://www.instagram.com/{clean_user}/",
+                    headers={
+                        "User-Agent": web_headers["User-Agent"],
+                        "Accept": "text/html,application/xhtml+xml",
+                        "Cookie": cookie_header,
+                    },
+                )
+                if html_resp.is_success:
+                    html_txt = html_resp.text
+                    for pat in (
+                        r'"profile_id"\s*:\s*"(\d+)"',
+                        r'"user_id"\s*:\s*"(\d+)"',
+                        r'profilePage_(\d+)',
+                    ):
+                        m = re.search(pat, html_txt)
+                        if m:
+                            target_user_id = m.group(1).strip()
+                            break
+                else:
+                    api_notes.append(f"html={html_resp.status_code}")
+            except Exception as exc:
+                api_notes.append(f"html_err={exc}")
+
+        # Step B: Fetch creator's Reels tab + Feed using numeric target_user_id
         if target_user_id:
+            # 1. Mobile Clips (Reels Tab) endpoint
             try:
                 clips_resp = client.post(
-                    "https://www.instagram.com/api/v1/clips/user/",
+                    "https://i.instagram.com/api/v1/clips/user/",
                     data={
                         "target_user_id": target_user_id,
                         "page_size": "12",
                         "include_feed_video": "true",
                     },
                     headers={
-                        **ig_headers,
+                        **mobile_headers,
                         "Content-Type": "application/x-www-form-urlencoded",
                     },
                 )
                 if clips_resp.is_success and "application/json" in (clips_resp.headers.get("content-type") or ""):
-                    clips_json = clips_resp.json()
-                    clip_items = (clips_json.get("items") if isinstance(clips_json, dict) else []) or []
-                    clips_found: list[dict] = []
-                    for entry in clip_items:
-                        if not isinstance(entry, dict):
-                            continue
-                        media = entry.get("media") if isinstance(entry.get("media"), dict) else entry
-                        code = (media.get("code") or "").strip()
-                        if not code or code in seen_codes:
-                            continue
-                        seen_codes.add(code)
-                        cap_obj = media.get("caption") if isinstance(media.get("caption"), dict) else {}
-                        clips_found.append({
-                            "url": f"https://www.instagram.com/reel/{code}/",
-                            "title": clean_caption_text(cap_obj.get("text") or ""),
-                        })
-                    # Prepend latest clips first so newest Reels tab uploads are prioritized
-                    results = (clips_found + results)[:limit]
+                    c_json = clips_resp.json()
+                    c_items = (c_json.get("items") if isinstance(c_json, dict) else []) or []
+                    results.extend(_extract_media_items_from_list(c_items, seen_codes, limit))
                 else:
-                    api_notes.append(f"clips={clips_resp.status_code}")
+                    api_notes.append(f"m_clips={clips_resp.status_code}")
             except Exception as exc:
-                api_notes.append(f"clips_err={exc}")
+                api_notes.append(f"m_clips_err={exc}")
+
+            # 2. Numeric User Feed endpoint (catches cross-posted reels/videos)
+            if len(results) < limit:
+                try:
+                    feed_resp = client.get(
+                        f"https://i.instagram.com/api/v1/feed/user/{target_user_id}/",
+                        params={"count": "12"},
+                        headers=mobile_headers,
+                    )
+                    if feed_resp.is_success and "application/json" in (feed_resp.headers.get("content-type") or ""):
+                        f_json = feed_resp.json()
+                        f_items = (f_json.get("items") if isinstance(f_json, dict) else []) or []
+                        results.extend(_extract_media_items_from_list(f_items, seen_codes, limit - len(results)))
+                    else:
+                        api_notes.append(f"m_feed={feed_resp.status_code}")
+                except Exception as exc:
+                    api_notes.append(f"m_feed_err={exc}")
 
     print(f"[IG SYNC] @{clean_user}: user_id={target_user_id or 'none'}, found={len(results)}, notes={api_notes}")
 
@@ -919,7 +915,7 @@ def fetch_instagram_latest_reels(creator_handle: str, limit: int = 6) -> list[di
             f"@{clean_user} scan blocked ({', '.join(api_notes)}). Instagram cookies expire ya checkpoint par hain — nayi IG_COOKIES_B64 dalein."
         )
 
-    return results[:limit]
+    return results[:limit], target_user_id
 
 
 def fetch_youtube_latest_videos(channel_id: str, limit: int = 4) -> list[dict]:
@@ -1007,109 +1003,136 @@ def run_creators_auto_sync(
     creator_id: str | None = None,
     max_per_creator: int = 2,
 ) -> dict:
-    query = supabase.table("followed_creators").select("*")
-    if creator_id:
-        query = query.eq("id", creator_id)
-    else:
-        query = query.eq("auto_upload", True)
-        if user_uuid:
-            query = query.eq("user_id", user_uuid)
-
-    raw_creators = query.execute().data
-    creators = [c for c in (raw_creators or []) if isinstance(c, dict)]
-    print(f"[CREATOR SYNC] Running for {len(creators)} creator(s)...")
-    if not creators:
-        return {"status": "ok", "checked_creators": 0, "uploaded_count": 0, "details": []}
-
-    total_uploaded = 0
-    details = []
-
-    for creator in creators:
-        c_id = creator["id"]
-        c_user = creator["user_id"]
-        platform = (creator.get("platform") or "").lower()
-        handle = creator.get("creator_handle") or "@creator"
-        category = normalize_category_label(creator.get("category"), "General")
-
-        existing_res = (
-            supabase.table("user_reels")
-            .select("source_url")
-            .eq("user_id", c_user)
-            .execute()
-        )
-        existing_urls = {
-            (r.get("source_url") or "").strip().rstrip("/").lower()
-            for r in (existing_res.data or [])
-            if isinstance(r, dict) and r.get("source_url")
+    if not _sync_lock.acquire(blocking=False):
+        return {
+            "status": "busy",
+            "checked_creators": 0,
+            "uploaded_count": 0,
+            "details": [],
+            "message": "Sync pehle se chal raha hai.",
         }
 
-        uploaded_for_creator = 0
-        latest_title_saved = creator.get("last_synced_title") or ""
-        error_msg = ""
+    try:
+        query = supabase.table("followed_creators").select("*")
+        if creator_id:
+            query = query.eq("id", creator_id)
+        else:
+            query = query.eq("auto_upload", True)
+            if user_uuid:
+                query = query.eq("user_id", user_uuid)
 
-        try:
-            if platform == "instagram":
-                candidates = fetch_instagram_latest_reels(handle, limit=6)
-                for item in candidates:
-                    if uploaded_for_creator >= max_per_creator:
-                        break
-                    norm = item["url"].strip().rstrip("/").lower()
-                    if norm in existing_urls:
-                        continue
-                    saved_row = save_single_auto_reel(c_user, "instagram", handle, category, item)
-                    existing_urls.add(norm)
-                    uploaded_for_creator += 1
-                    total_uploaded += 1
-                    latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+        raw_creators = query.execute().data
+        creators = [c for c in (raw_creators or []) if isinstance(c, dict)]
+        print(f"[CREATOR SYNC] Running for {len(creators)} creator(s)...")
+        if not creators:
+            return {"status": "ok", "checked_creators": 0, "uploaded_count": 0, "details": []}
 
-            elif platform == "youtube":
-                candidates = fetch_youtube_latest_videos(creator.get("channel_id") or "", limit=4)
-                for item in candidates:
-                    if uploaded_for_creator >= max_per_creator:
-                        break
-                    vid_id = item["video_id"]
-                    yt_variants = {
-                        f"https://www.youtube.com/shorts/{vid_id}".lower(),
-                        f"https://www.youtube.com/watch?v={vid_id}".lower(),
-                        f"https://youtu.be/{vid_id}".lower(),
-                    }
-                    if any(v in existing_urls for v in yt_variants):
-                        continue
-                    saved_row = save_single_auto_reel(c_user, "youtube", handle, category, item)
-                    existing_urls.update(yt_variants)
-                    uploaded_for_creator += 1
-                    total_uploaded += 1
-                    latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+        total_uploaded = 0
+        details = []
 
-        except Exception as exc:
-            error_msg = str(exc)
-            print(f"[CREATOR SYNC ERROR] {handle}: {error_msg}")
+        for idx, creator in enumerate(creators):
+            if idx > 0:
+                time.sleep(2.0)
 
-        try:
-            supabase.table("followed_creators").update({
-                "last_checked_at": datetime.now(timezone.utc).isoformat(),
-                "last_synced_title": latest_title_saved,
-            }).eq("id", c_id).execute()
-        except Exception:
-            pass
+            c_id = creator["id"]
+            c_user = creator["user_id"]
+            platform = (creator.get("platform") or "").lower()
+            handle = creator.get("creator_handle") or "@creator"
+            cached_chan_id = (creator.get("channel_id") or "").strip()
+            category = normalize_category_label(creator.get("category"), "General")
 
-        details.append({
-            "id": c_id,
-            "platform": platform,
-            "creator_handle": handle,
-            "category": category,
-            "uploaded": uploaded_for_creator,
-            "error": error_msg or None,
-        })
+            existing_res = (
+                supabase.table("user_reels")
+                .select("source_url")
+                .eq("user_id", c_user)
+                .execute()
+            )
+            existing_urls = {
+                (r.get("source_url") or "").strip().rstrip("/").lower()
+                for r in (existing_res.data or [])
+                if isinstance(r, dict) and r.get("source_url")
+            }
 
-    result_summary = {
-        "status": "ok",
-        "checked_creators": len(creators),
-        "uploaded_count": total_uploaded,
-        "details": details,
-    }
-    print(f"[CREATOR SYNC DONE] {result_summary}")
-    return result_summary
+            uploaded_for_creator = 0
+            latest_title_saved = creator.get("last_synced_title") or ""
+            resolved_chan_id = cached_chan_id
+            error_msg = ""
+
+            try:
+                if platform == "instagram":
+                    candidates, resolved_ig_uid = fetch_instagram_latest_reels(
+                        handle,
+                        cached_user_id=cached_chan_id,
+                        limit=6,
+                    )
+                    if resolved_ig_uid:
+                        resolved_chan_id = resolved_ig_uid
+
+                    for item in candidates:
+                        if uploaded_for_creator >= max_per_creator:
+                            break
+                        norm = item["url"].strip().rstrip("/").lower()
+                        if norm in existing_urls:
+                            continue
+                        saved_row = save_single_auto_reel(c_user, "instagram", handle, category, item)
+                        existing_urls.add(norm)
+                        uploaded_for_creator += 1
+                        total_uploaded += 1
+                        latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+
+                elif platform == "youtube":
+                    candidates = fetch_youtube_latest_videos(cached_chan_id, limit=4)
+                    for item in candidates:
+                        if uploaded_for_creator >= max_per_creator:
+                            break
+                        vid_id = item["video_id"]
+                        yt_variants = {
+                            f"https://www.youtube.com/shorts/{vid_id}".lower(),
+                            f"https://www.youtube.com/watch?v={vid_id}".lower(),
+                            f"https://youtu.be/{vid_id}".lower(),
+                        }
+                        if any(v in existing_urls for v in yt_variants):
+                            continue
+                        saved_row = save_single_auto_reel(c_user, "youtube", handle, category, item)
+                        existing_urls.update(yt_variants)
+                        uploaded_for_creator += 1
+                        total_uploaded += 1
+                        latest_title_saved = saved_row.get("ai_title") or latest_title_saved
+
+            except Exception as exc:
+                error_msg = str(exc)
+                print(f"[CREATOR SYNC ERROR] {handle}: {error_msg}")
+
+            try:
+                update_fields = {
+                    "last_checked_at": datetime.now(timezone.utc).isoformat(),
+                    "last_synced_title": latest_title_saved,
+                }
+                if resolved_chan_id and resolved_chan_id != cached_chan_id:
+                    update_fields["channel_id"] = resolved_chan_id
+                supabase.table("followed_creators").update(update_fields).eq("id", c_id).execute()
+            except Exception:
+                pass
+
+            details.append({
+                "id": c_id,
+                "platform": platform,
+                "creator_handle": handle,
+                "category": category,
+                "uploaded": uploaded_for_creator,
+                "error": error_msg or None,
+            })
+
+        result_summary = {
+            "status": "ok",
+            "checked_creators": len(creators),
+            "uploaded_count": total_uploaded,
+            "details": details,
+        }
+        print(f"[CREATOR SYNC DONE] {result_summary}")
+        return result_summary
+    finally:
+        _sync_lock.release()
 
 
 def _run_cron_sync_safe():
@@ -1267,7 +1290,7 @@ def sync_creators_endpoint(payload: SyncCreatorsRequest):
 
 @app.api_route("/api/cron/sync-creators", methods=["GET", "POST"])
 def cron_sync_all_creators(background_tasks: BackgroundTasks):
-    if _cron_sync_running:
+    if _cron_sync_running or _sync_lock.locked():
         return {"status": "already_running", "message": "Creator sync pehle se chal raha hai."}
     background_tasks.add_task(_run_cron_sync_safe)
     return {"status": "started", "message": "Background creator sync start ho gaya hai."}
