@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import requests
 import yt_dlp
@@ -57,7 +57,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.0.0")
+app = FastAPI(title="Reelgram Backend API", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -70,7 +70,7 @@ app.add_middleware(
 
 # Short-lived in-memory cache for Telegram file URLs so scrub/Range requests stay fast
 _tg_file_cache: Dict[str, Tuple[str, float]] = {}
-TG_FILE_CACHE_TTL = 1800  # 30 minutes (Telegram links stay valid >= 1 hour)
+TG_FILE_CACHE_TTL = 1800  # 30 minutes
 
 
 # ==================== SCHEMAS ====================
@@ -86,7 +86,7 @@ class UpdateCategoryRequest(BaseModel):
     user_id: Optional[str] = None
 
 
-# ==================== URL & TEXT HELPERS ====================
+# ==================== URL, USERNAME & TEXT HELPERS ====================
 def clean_category(raw: Optional[str]) -> str:
     txt = re.sub(r"\s+", " ", (raw or "").strip())
     if not txt:
@@ -94,12 +94,69 @@ def clean_category(raw: Optional[str]) -> str:
     return txt[0].upper() + txt[1:]
 
 
+def is_numeric_handle(val: Optional[str]) -> bool:
+    txt = str(val or "").strip().lstrip("@")
+    return bool(re.fullmatch(r"\d+", txt))
+
+
 def clean_username(raw: Optional[str], fallback: str = "@reelgram_creator") -> str:
-    txt = (raw or "").strip().lstrip("@")
+    txt = re.sub(r"\s+", " ", (raw or "").strip().lstrip("@")).strip(".,;:|/")
     if not txt:
         return fallback
-    txt = txt.split()[0].strip(".,;:|/")
-    return f"@{txt}" if txt else fallback
+    return f"@{txt}"
+
+
+def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
+    """
+    Picks the real @username / creator name and skips numeric IDs
+    (e.g., Instagram `uploader_id` pk and TikTok numeric `uploader_id`).
+    """
+    candidates: List[Optional[str]] = []
+
+    if platform == "tiktok" and url:
+        m = re.search(r"tiktok\.com/@([^/?#]+)", url, re.I)
+        if m:
+            candidates.append(m.group(1))
+
+    if platform == "instagram":
+        # yt-dlp instagram: channel=username, uploader=full_name, uploader_id=numeric pk
+        candidates.extend([
+            info.get("channel"),
+            info.get("uploader"),
+            info.get("creator"),
+            info.get("uploader_id"),
+        ])
+    elif platform == "tiktok":
+        # yt-dlp tiktok: uploader=handle, channel=display name, uploader_id=numeric id
+        candidates.extend([
+            info.get("uploader"),
+            info.get("creator"),
+            info.get("channel"),
+            info.get("uploader_id"),
+        ])
+    elif platform == "youtube":
+        candidates.extend([
+            info.get("uploader_id"),
+            info.get("uploader"),
+            info.get("channel"),
+        ])
+    else:
+        candidates.extend([
+            info.get("channel"),
+            info.get("uploader"),
+            info.get("creator"),
+            info.get("uploader_id"),
+        ])
+
+    for cand in candidates:
+        txt = str(cand or "").strip().lstrip("@")
+        if not txt or txt.lower() in ("none", "null", "unknown", "na"):
+            continue
+        if is_numeric_handle(txt):
+            continue
+        return clean_username(txt, fallback=f"@{platform}")
+
+    return f"@{platform}"
 
 
 def clean_caption(raw_title: Optional[str], username: str, fallback: str = "Untitled Reel") -> str:
@@ -314,7 +371,6 @@ def upload_file_to_telegram(
     safe_caption = (caption or "")[:1024]
 
     if is_image:
-        # sendDocument preserves original quality without compression
         endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
         field_name = "document"
         data_payload = {"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption}
@@ -337,7 +393,6 @@ def upload_file_to_telegram(
 
     tg_json = resp.json() if resp.content else {}
     if not resp.ok or not tg_json.get("ok"):
-        # Fallback for videos rejected by sendVideo (e.g., unusual codec/container)
         if not is_image:
             with open(file_path, "rb") as f_doc:
                 doc_resp = requests.post(
@@ -588,7 +643,6 @@ def process_reel(payload: ProcessReelRequest):
         cookies_path = write_platform_cookies(platform, tmpdir)
 
         try:
-            # Direct gallery-dl route for TikTok photo posts
             if platform == "tiktok" and re.search(r"/photo/\d+", url, re.I):
                 return process_photo_post_via_gallery_dl(
                     url=url,
@@ -633,9 +687,9 @@ def process_reel(payload: ProcessReelRequest):
                     )
             raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:300]}")
 
-        raw_user = info.get("uploader_id") or info.get("uploader") or info.get("channel") or platform
-        username = clean_username(str(raw_user), fallback=f"@{platform}")
-        raw_title = (payload.title or info.get("title") or info.get("description") or "").splitlines()[0]
+        username = pick_best_username(info, url, platform)
+        raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
+        raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
         final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
 
         tg_caption = f"{username} | {category} | {final_title}"
@@ -646,7 +700,6 @@ def process_reel(payload: ProcessReelRequest):
         except Exception as tg_err:
             raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
 
-        # Generate & store CORS-friendly thumbnail for Bento grid + Face Recognition
         thumb_url = ""
         thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
         local_thumb: Optional[str] = None
@@ -759,6 +812,71 @@ async def upload_reel_file(
         return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
 
 
+@app.post("/api/reels/fix-usernames")
+def fix_numeric_usernames(limit: int = Query(default=20, ge=1, le=100)):
+    res = supabase.table("user_reels").select("id, source_url, ig_username").order("created_at", desc=True).execute()
+    numeric_rows = [
+        r for r in (res.data or [])
+        if is_numeric_handle(r.get("ig_username")) and (r.get("source_url") or "").startswith("http")
+    ][:limit]
+
+    updated: List[Dict[str, str]] = []
+    failed: List[Dict[str, str]] = []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cookie_cache: Dict[str, Optional[str]] = {}
+
+        for row in numeric_rows:
+            reel_id = row["id"]
+            src_url = row["source_url"]
+            old_name = row.get("ig_username") or ""
+            platform = detect_platform(src_url)
+            new_name = ""
+
+            if platform == "tiktok":
+                m = re.search(r"tiktok\.com/@([^/?#]+)", src_url, re.I)
+                if m and not is_numeric_handle(m.group(1)):
+                    new_name = clean_username(m.group(1))
+
+            if not new_name:
+                if platform not in cookie_cache:
+                    cookie_cache[platform] = write_platform_cookies(platform, tmpdir)
+                ydl_opts: Dict[str, Any] = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "noplaylist": True,
+                    "socket_timeout": 20,
+                }
+                if cookie_cache[platform]:
+                    ydl_opts["cookiefile"] = cookie_cache[platform]
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(src_url, download=False) or {}
+                    if "entries" in info and info["entries"]:
+                        info = next((e for e in info["entries"] if e), info)
+                    candidate = pick_best_username(info, src_url, platform)
+                    if candidate and candidate.lower() != f"@{platform}" and not is_numeric_handle(candidate):
+                        new_name = candidate
+                except Exception as exc:
+                    failed.append({"id": str(reel_id), "error": str(exc)[:140]})
+                    continue
+
+            if new_name:
+                supabase.table("user_reels").update({"ig_username": new_name}).eq("id", reel_id).execute()
+                updated.append({"id": str(reel_id), "old": old_name, "new": new_name})
+            else:
+                failed.append({"id": str(reel_id), "error": "Username not found"})
+
+    return {
+        "status": "ok",
+        "checked": len(numeric_rows),
+        "updated_count": len(updated),
+        "updated": updated,
+        "failed": failed,
+    }
+
+
 @app.api_route("/api/reels/{reel_id}/stream", methods=["GET", "HEAD"])
 def stream_reel(reel_id: str, request: Request):
     res = supabase.table("user_reels").select("*").eq("id", reel_id).limit(1).execute()
@@ -779,7 +897,6 @@ def stream_reel(reel_id: str, request: Request):
     tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
     upstream = requests.get(tg_url, headers=req_headers, stream=True, timeout=60)
 
-    # Refresh expired Telegram file path once automatically
     if upstream.status_code in (401, 403, 404):
         upstream.close()
         tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
@@ -835,8 +952,6 @@ def update_reel_category(reel_id: str, payload: UpdateCategoryRequest):
 
 @app.delete("/api/reels/{reel_id}")
 def delete_reel(reel_id: str, user_id: Optional[str] = Query(default=None)):
-    # Note: Strict multi-user lock ke liye `.eq("user_id", user_id)` lagaya ja sakta hai.
-    # Abhi flexible rakha hai taaki Extension UUID aur Guest workspace dono delete kar sakein.
     res = supabase.table("user_reels").delete().eq("id", reel_id).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Reel not found.")
