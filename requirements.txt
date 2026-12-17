@@ -8,3 +8,6 @@ yt-dlp
 imageio-ffmpeg
 python-multipart
 curl-cffi
+gallery-dl
+requests
+
