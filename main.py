@@ -1,886 +1,843 @@
 import base64
-import gc
+import glob
 import json
+import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
 import uuid
-from urllib.parse import urlparse
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
-import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+import requests
+import yt_dlp
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
-from supabase import create_client
+from supabase import Client, create_client
 
-app = FastAPI()
+# ==================== CONFIG & ENV VARS ====================
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip()
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_SERVICE_KEY")
+    or ""
+).strip()
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHANNEL_ID = (
+    os.getenv("TELEGRAM_CHANNEL_ID")
+    or os.getenv("TELEGRAM_CHAT_ID")
+    or ""
+).strip()
+THUMBNAIL_BUCKET = (os.getenv("THUMBNAIL_BUCKET") or "thumbnails").strip()
+
+IG_COOKIES_B64 = (os.getenv("IG_COOKIES_B64") or "").strip()
+YT_COOKIES_B64 = (os.getenv("YT_COOKIES_B64") or "").strip()
+FB_COOKIES_B64 = (os.getenv("FB_COOKIES_B64") or "").strip()
+TT_COOKIES_B64 = (os.getenv("TT_COOKIES_B64") or "").strip()
+
+ALLOWED_ORIGINS_ENV = (os.getenv("ALLOWED_ORIGINS") or "*").strip()
+ALLOWED_ORIGINS = (
+    ["*"]
+    if ALLOWED_ORIGINS_ENV == "*"
+    else [o.strip() for o in ALLOWED_ORIGINS_ENV.split(",") if o.strip()]
+)
+
+TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024  # Standard Bot API multipart upload limit
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
+VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
+
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY env var.")
+
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+app = FastAPI(title="Reelgram Backend API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_SERVICE_KEY"]
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID", "-1005845782501").strip()
-IG_COOKIES_B64 = os.environ.get("IG_COOKIES_B64", "").strip()
-FB_COOKIES_B64 = os.environ.get("FB_COOKIES_B64", "").strip()
-YT_COOKIES_B64 = os.environ.get("YT_COOKIES_B64", "").strip()
-RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
-THUMBNAIL_BUCKET = os.environ.get("THUMBNAIL_BUCKET", "reel-thumbnails").strip()
-DEFAULT_USER_UUID = os.environ.get(
-    "DEFAULT_USER_UUID", "b2e9e0d1-760b-4e83-a617-72e5777eb626"
-).strip()
-
-supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Short-lived in-memory cache for Telegram file URLs so scrub/Range requests stay fast
+_tg_file_cache: Dict[str, Tuple[str, float]] = {}
+TG_FILE_CACHE_TTL = 1800  # 30 minutes (Telegram links stay valid >= 1 hour)
 
 
-class ReelRequest(BaseModel):
+# ==================== SCHEMAS ====================
+class ProcessReelRequest(BaseModel):
     url: str
-    user_id: str | None = None
-    title: str | None = None
-    category: str | None = None
+    user_id: str = "default-user"
+    title: Optional[str] = None
+    category: str = "General"
 
 
-class CategoryUpdateRequest(BaseModel):
+class UpdateCategoryRequest(BaseModel):
     category: str
-    user_id: str | None = None
+    user_id: Optional[str] = None
 
 
-def resolve_user_uuid(raw_user_id: str | None) -> str:
-    candidate = (raw_user_id or "").strip()
-    if candidate:
-        try:
-            return str(uuid.UUID(candidate))
-        except ValueError:
-            pass
-    return DEFAULT_USER_UUID
+# ==================== URL & TEXT HELPERS ====================
+def clean_category(raw: Optional[str]) -> str:
+    txt = re.sub(r"\s+", " ", (raw or "").strip())
+    if not txt:
+        return "General"
+    return txt[0].upper() + txt[1:]
 
 
-def extract_youtube_id(raw_url: str) -> str | None:
-    patterns = [
-        r"(?:youtube\.com/shorts/)([A-Za-z0-9_-]{11})",
-        r"(?:youtube\.com/watch\?.*v=)([A-Za-z0-9_-]{11})",
-        r"(?:youtu\.be/)([A-Za-z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([A-Za-z0-9_-]{11})",
-    ]
-    for pat in patterns:
-        m = re.search(pat, raw_url.strip(), re.IGNORECASE)
-        if m:
-            return m.group(1)
-    return None
-
-
-def canonicalize_ig_url(raw_url: str) -> str:
-    yt_id = extract_youtube_id(raw_url)
-    if yt_id:
-        if "/shorts/" in raw_url.lower():
-            return f"https://www.youtube.com/shorts/{yt_id}"
-        return f"https://www.youtube.com/watch?v={yt_id}"
-
-    parsed = urlparse(raw_url.strip())
-    host = (parsed.netloc or "").lower()
-    parts = [p for p in parsed.path.split("/") if p]
-
-    if "instagram.com" in host:
-        if len(parts) >= 3 and parts[0].lower() == "stories":
-            return f"https://www.instagram.com/stories/{parts[1]}/{parts[2]}/"
-        if len(parts) >= 2 and parts[0].lower() in {"reel", "reels", "p", "tv"}:
-            kind = "reel" if parts[0].lower() in {"reel", "reels"} else parts[0].lower()
-            code = parts[1].strip()
-            return f"https://www.instagram.com/{kind}/{code}/"
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/") + "/"
-
-    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
-        if parsed.query and "v=" in parsed.query:
-            return f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{parsed.query}"
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
-
-    return raw_url.strip()
-
-
-def build_telegram_link(chat_id: str, message_id: int) -> str:
-    chat_str = str(chat_id).strip()
-    if chat_str.startswith("-100"):
-        internal_id = chat_str[4:]
-        return f"https://t.me/c/{internal_id}/{message_id}"
-    clean_username = chat_str.lstrip("@")
-    return f"https://t.me/{clean_username}/{message_id}"
-
-
-def clean_caption_text(raw: str) -> str:
-    no_tags = re.sub(r"#\S+", "", raw or "")
-    return re.sub(r"\s+", " ", no_tags).strip()
-
-
-def normalize_username(raw_user: str | None, url: str) -> str:
-    candidate = (raw_user or "").strip().lstrip("@").strip()
-    if candidate and not candidate.isdigit():
-        if " " not in candidate:
-            return f"@{candidate}"
-        return candidate
-
-    parsed = urlparse(url)
-    host = (parsed.netloc or "").lower()
-    parts = [p for p in parsed.path.split("/") if p]
-
-    if len(parts) >= 2 and parts[0].lower() == "stories" and parts[1].lower() != "highlights":
-        return f"@{parts[1]}"
-
-    ignored = {"reel", "reels", "p", "tv", "stories", "share", "watch", "videos", "video", "groups", "shorts"}
-    if len(parts) >= 2 and parts[0].lower() not in ignored:
-        return f"@{parts[0]}"
-    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com")):
-        return "@facebook_creator"
-    if any(d in host for d in ("youtube.com", "youtu.be")):
-        return "@youtube_creator"
-    return "@instagram_creator"
-
-
-def get_ffmpeg_path() -> str | None:
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
-
-
-def inspect_media_streams(ffmpeg_exe: str | None, file_path: str) -> str:
-    if not ffmpeg_exe:
-        return "ffmpeg not available"
-    try:
-        proc = subprocess.run(
-            [ffmpeg_exe, "-hide_banner", "-i", file_path],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        output = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        streams = [line.strip() for line in output.splitlines() if "Stream #" in line]
-        return " | ".join(streams) if streams else "No streams found"
-    except Exception as exc:
-        return f"Inspect error: {exc}"
-
-
-def convert_image_to_mp4(ffmpeg_exe: str, image_path: str, out_mp4_path: str, duration: int = 5) -> bytes:
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-loop", "1",
-        "-i", image_path,
-        "-t", str(duration),
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:v", "libx264",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        out_mp4_path,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if proc.returncode != 0 or not os.path.isfile(out_mp4_path):
-        raise RuntimeError(f"Photo story conversion failed: {(proc.stderr or '').strip()}")
-    with open(out_mp4_path, "rb") as vf:
-        return vf.read()
-
-
-def extract_video_thumbnail(ffmpeg_exe: str | None, video_path: str, out_jpg_path: str) -> bytes | None:
-    if not ffmpeg_exe:
-        return None
-    try:
-        subprocess.run(
-            [ffmpeg_exe, "-y", "-i", video_path, "-ss", "00:00:01", "-vframes", "1", out_jpg_path],
-            capture_output=True,
-            timeout=20,
-        )
-        if os.path.isfile(out_jpg_path):
-            with open(out_jpg_path, "rb") as tf:
-                return tf.read()
-    except Exception:
-        pass
-    return None
-
-
-def download_youtube_via_rapidapi(url: str, yt_id: str) -> tuple[bytes, bytes | None, str, str, str]:
-    if not RAPIDAPI_KEY:
-        raise RuntimeError(
-            "YouTube MP4 download karne ke liye Render Environment mein RAPIDAPI_KEY add karein."
-        )
-
-    watch_url = f"https://www.youtube.com/watch?v={yt_id}"
-    rapid_headers = {
-        "x-rapidapi-host": "youtube-info-download-api.p.rapidapi.com",
-        "x-rapidapi-key": RAPIDAPI_KEY,
-    }
-
-    yt_title = ""
-    yt_author = "@youtube_creator"
-    thumb_bytes = None
-
-    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        try:
-            oe = client.get(
-                "https://www.youtube.com/oembed",
-                params={"url": watch_url, "format": "json"},
-                timeout=15.0,
-            )
-            if oe.is_success:
-                oe_data = oe.json()
-                if isinstance(oe_data, dict):
-                    yt_title = clean_caption_text(oe_data.get("title") or "")
-                    if oe_data.get("author_name"):
-                        yt_author = normalize_username(oe_data["author_name"], url)
-                    thumb_url = oe_data.get("thumbnail_url") or f"https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg"
-                    t_resp = client.get(thumb_url, timeout=20.0)
-                    if t_resp.is_success and t_resp.content:
-                        thumb_bytes = t_resp.content
-        except Exception:
-            pass
-
-        video_bytes = None
-        last_error = "YouTube download failed."
-
-        for quality in ("720", "360"):
-            start_resp = client.get(
-                "https://youtube-info-download-api.p.rapidapi.com/ajax/download.php",
-                headers=rapid_headers,
-                params={"format": quality, "url": watch_url},
-                timeout=30.0,
-            )
-            if not start_resp.is_success:
-                last_error = f"RapidAPI error ({start_resp.status_code}): {start_resp.text[:200]}"
-                continue
-
-            start_data = start_resp.json()
-            if not isinstance(start_data, dict):
-                last_error = "RapidAPI invalid response."
-                continue
-
-            if not yt_title:
-                info_block = start_data.get("info") if isinstance(start_data.get("info"), dict) else {}
-                yt_title = clean_caption_text(info_block.get("title") or start_data.get("title") or "")
-
-            progress_url = (start_data.get("progress_url") or "").strip()
-            if not progress_url:
-                last_error = f"RapidAPI ne progress_url nahi diya: {start_data}"
-                continue
-
-            download_url = ""
-            for _ in range(45):
-                time.sleep(2)
-                p_resp = client.get(progress_url, timeout=20.0)
-                if not p_resp.is_success:
-                    continue
-                p_data = p_resp.json()
-                if not isinstance(p_data, dict):
-                    continue
-                prog = int(p_data.get("progress") or 0)
-                success = p_data.get("success")
-
-                if prog >= 1000:
-                    if str(success) in ("1", "True", "true") and p_data.get("download_url"):
-                        download_url = p_data["download_url"]
-                    else:
-                        last_error = p_data.get("text") or "Video conversion failed on API server."
-                    break
-
-            if not download_url:
-                continue
-
-            v_resp = client.get(download_url, timeout=120.0)
-            if v_resp.is_success and len(v_resp.content) > 50_000:
-                if len(v_resp.content) <= 48_000_000:
-                    video_bytes = v_resp.content
-                    break
-                else:
-                    last_error = "Video 48MB se badi hai, lower quality try kar rahe hain..."
-                    continue
-
-        if not video_bytes:
-            raise RuntimeError(last_error)
-
-    if not thumb_bytes:
-        ffmpeg_exe = get_ffmpeg_path()
-        if ffmpeg_exe:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                v_path = os.path.join(tmpdir, "yt.mp4")
-                t_path = os.path.join(tmpdir, "thumb.jpg")
-                with open(v_path, "wb") as f:
-                    f.write(video_bytes)
-                thumb_bytes = extract_video_thumbnail(ffmpeg_exe, v_path, t_path)
-
-    return video_bytes, thumb_bytes, "jpg", yt_title, yt_author
-
-
-def download_reel_media(url: str) -> tuple[bytes, bytes | None, str, str, str]:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        output_template = os.path.join(tmpdir, "reel.%(ext)s")
-        ffmpeg_exe = get_ffmpeg_path()
-
-        parsed = urlparse(url)
-        host = (parsed.netloc or "").lower()
-        is_instagram = "instagram.com" in host
-        is_ig_story = is_instagram and "/stories/" in (parsed.path or "").lower()
-        is_facebook = any(d in host for d in ("facebook.com", "fb.watch", "fb.com"))
-        is_youtube = any(d in host for d in ("youtube.com", "youtu.be"))
-
-        if is_ig_story and not IG_COOKIES_B64:
-            raise RuntimeError("Instagram Story download karne ke liye Render mein IG_COOKIES_B64 set hona zaroori hai.")
-
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--user-agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "--write-thumbnail",
-            "--write-info-json",
-            "--convert-thumbnails",
-            "jpg",
-            "-f",
-            "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            output_template,
-        ]
-
-        if ffmpeg_exe:
-            cmd.extend(["--ffmpeg-location", ffmpeg_exe])
-
-        active_cookies_b64 = (
-            IG_COOKIES_B64 if is_instagram
-            else (FB_COOKIES_B64 if is_facebook else (YT_COOKIES_B64 if is_youtube else ""))
-        )
-
-        if active_cookies_b64:
-            try:
-                cookie_bytes = base64.b64decode(active_cookies_b64)
-                cookies_path = os.path.join(tmpdir, "cookies.txt")
-                with open(cookies_path, "wb") as cf:
-                    cf.write(cookie_bytes)
-                cmd.extend(["--cookies", cookies_path])
-            except Exception as exc:
-                print(f"[COOKIES WARNING] Failed to decode cookies: {exc}")
-
-        cmd.append(url)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-
-        video_bytes = None
-        thumb_bytes = None
-        thumb_path = None
-        thumb_ext = "jpg"
-        caption_context = ""
-        raw_username = ""
-
-        files_in_dir = os.listdir(tmpdir)
-        video_candidates = [
-            f for f in files_in_dir
-            if f.lower().endswith((".mp4", ".webm", ".mkv", ".mov", ".m4v"))
-            and not f.lower().endswith(".part")
-        ]
-        video_candidates.sort(
-            key=lambda name: os.path.getsize(os.path.join(tmpdir, name)),
-            reverse=True,
-        )
-
-        if video_candidates:
-            chosen_path = os.path.join(tmpdir, video_candidates[0])
-            print(f"[MEDIA STREAMS] {video_candidates[0]}: {inspect_media_streams(ffmpeg_exe, chosen_path)}")
-            with open(chosen_path, "rb") as vf:
-                video_bytes = vf.read()
-
-        for fname in files_in_dir:
-            fpath = os.path.join(tmpdir, fname)
-            if not os.path.isfile(fpath):
-                continue
-            lower = fname.lower()
-            if lower.endswith((".jpg", ".jpeg", ".png", ".webp")) and thumb_bytes is None:
-                thumb_path = fpath
-                thumb_ext = (
-                    "png"
-                    if lower.endswith(".png")
-                    else ("webp" if lower.endswith(".webp") else "jpg")
-                )
-                with open(fpath, "rb") as tf:
-                    thumb_bytes = tf.read()
-            elif lower.endswith(".info.json"):
-                try:
-                    with open(fpath, "r", encoding="utf-8") as jf:
-                        info = json.load(jf)
-                    if not isinstance(info, dict):
-                        info = {}
-
-                    raw_uploader = (
-                        info.get("uploader")
-                        or info.get("channel")
-                        or info.get("creator")
-                        or ""
-                    ).strip()
-                    raw_id = str(
-                        info.get("uploader_id")
-                        or info.get("channel_id")
-                        or ""
-                    ).strip()
-
-                    if raw_id and not raw_id.isdigit():
-                        raw_username = raw_id
-                    elif raw_uploader and not raw_uploader.isdigit():
-                        raw_username = raw_uploader
-                    else:
-                        raw_username = raw_uploader or raw_id
-
-                    desc = clean_caption_text(info.get("description") or info.get("title") or "")
-                    parts = [p for p in [raw_uploader, desc[:300]] if p]
-                    caption_context = " — ".join(parts)
-                except Exception:
-                    pass
-
-        if not video_bytes and thumb_path and ffmpeg_exe:
-            out_mp4 = os.path.join(tmpdir, "photo_story.mp4")
-            video_bytes = convert_image_to_mp4(ffmpeg_exe, thumb_path, out_mp4, duration=5)
-
-        if not video_bytes:
-            err_msg = (proc.stderr or proc.stdout or "yt-dlp failed").strip()
-            if is_ig_story:
-                raise RuntimeError(f"Story download nahi ho saki (cookies expire ya story 24h se purani ho sakti hai): {err_msg}")
-            raise RuntimeError(f"Reel download error: {err_msg}")
-
-        ig_username = normalize_username(raw_username, url)
-        return video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username
-
-
-def upload_thumbnail_to_supabase(thumb_bytes: bytes | None, ext: str, user_id: str) -> str | None:
-    if not thumb_bytes:
-        return None
-
-    content_type = (
-        "image/png"
-        if ext == "png"
-        else ("image/webp" if ext == "webp" else "image/jpeg")
-    )
-    object_path = f"{user_id}/{uuid.uuid4().hex}.{ext}"
-
-    try:
-        supabase.storage.from_(THUMBNAIL_BUCKET).upload(
-            path=object_path,
-            file=thumb_bytes,
-            file_options={"content-type": content_type, "upsert": "true"},
-        )
-        return supabase.storage.from_(THUMBNAIL_BUCKET).get_public_url(object_path)
-    except Exception:
-        return None
-
-
-def send_video_to_telegram(video_bytes: bytes, caption: str) -> tuple[str, str | None]:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID")
-
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
-    files = {"video": ("reel.mp4", video_bytes, "video/mp4")}
-    data = {
-        "chat_id": TELEGRAM_CHANNEL_ID,
-        "caption": caption[:1024],
-        "supports_streaming": "true",
-    }
-
-    with httpx.Client(timeout=120.0) as client:
-        resp = client.post(api_url, data=data, files=files)
-        payload = resp.json()
-
-    if not isinstance(payload, dict) or not resp.is_success or not payload.get("ok"):
-        raise RuntimeError(f"Telegram upload failed: {payload}")
-
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    message_id = result["message_id"]
-    video_obj = (
-        result.get("video")
-        or result.get("animation")
-        or result.get("document")
-        or {}
-    )
-    if not isinstance(video_obj, dict):
-        video_obj = {}
-    file_id = video_obj.get("file_id")
-    return build_telegram_link(TELEGRAM_CHANNEL_ID, message_id), file_id
-
-
-def normalize_category_label(raw_cat: str | None, fallback: str = "General") -> str:
-    cleaned = re.sub(r"\s+", " ", (raw_cat or "").strip())
-    if not cleaned:
+def clean_username(raw: Optional[str], fallback: str = "@reelgram_creator") -> str:
+    txt = (raw or "").strip().lstrip("@")
+    if not txt:
         return fallback
-    return (cleaned[0].upper() + cleaned[1:])[:40]
+    txt = txt.split()[0].strip(".,;:|/")
+    return f"@{txt}" if txt else fallback
 
 
-def build_manual_title_and_category(
-    custom_title: str | None,
-    custom_category: str | None,
-    context_text: str,
-    ig_username: str,
-) -> tuple[str, str]:
-    clean_title = (custom_title or "").strip()
-    if not clean_title:
-        clean_title = context_text[:65].strip() if context_text else f"Reel by {ig_username}"
-
-    clean_cat = normalize_category_label(custom_category, "General")
-    return clean_title[:80], clean_cat
+def clean_caption(raw_title: Optional[str], username: str, fallback: str = "Untitled Reel") -> str:
+    title = re.sub(r"\s+", " ", (raw_title or "").strip())
+    handle = username.lstrip("@").strip()
+    if handle and title.lower().startswith(handle.lower()):
+        stripped = re.sub(r"^[\s—–\-:|]+", "", title[len(handle):]).strip()
+        if stripped:
+            title = stripped
+    return (title or fallback)[:180]
 
 
-def delete_telegram_message_if_possible(video_url: str | None) -> None:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID or not video_url:
-        return
-    match = re.search(r"https?://t\.me/(?:c/\d+|[^/]+)/(\d+)", video_url.strip())
-    if not match:
-        return
-    message_id = int(match.group(1))
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMessage"
+def detect_platform(url: str) -> str:
+    host = (urlparse(url).netloc or "").lower()
+    if "instagram.com" in host or "instagr.am" in host:
+        return "instagram"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    if "tiktok.com" in host:
+        return "tiktok"
+    if "facebook.com" in host or "fb.watch" in host or "fb.com" in host:
+        return "facebook"
+    return "other"
+
+
+def is_photo_fallback_supported(url: str) -> bool:
+    u = (url or "").lower()
+    if re.search(r"instagram\.com/(?:p|reel|reels)/[a-z0-9_-]+", u):
+        return True
+    if re.search(r"tiktok\.com/(?:@[^/]+/)?photo/\d+", u):
+        return True
+    return False
+
+
+def extract_media_key(raw_url: str) -> str:
+    u = (raw_url or "").strip()
+    m_ig = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", u, re.I)
+    if m_ig:
+        return f"ig:{m_ig.group(1).lower()}"
+
+    m_yt = re.search(
+        r"(?:youtube\.com/shorts/|youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/embed/)([A-Za-z0-9_-]{11})",
+        u,
+        re.I,
+    )
+    if m_yt:
+        return f"yt:{m_yt.group(1)}"
+
+    m_tt = re.search(r"tiktok\.com/(?:@[^/]*/)?(?:video|photo)/(\d+)", u, re.I)
+    if m_tt:
+        return f"tt:{m_tt.group(1)}"
+
+    parsed = urlparse(u)
+    clean_path = parsed.path.rstrip("/").lower()
+    return f"{parsed.netloc.lower().replace('www.', '')}{clean_path}"
+
+
+def normalize_url_comparable(raw_url: str) -> str:
+    u = (raw_url or "").strip().lower()
+    u = re.sub(r"^https?://(www\.)?", "", u)
+    return u.split("?")[0].rstrip("/")
+
+
+def find_existing_duplicate(url: str, user_id: str) -> Optional[Dict[str, Any]]:
+    target_key = extract_media_key(url)
+    target_norm = normalize_url_comparable(url)
     try:
-        with httpx.Client(timeout=20.0) as client:
-            client.post(api_url, json={"chat_id": TELEGRAM_CHANNEL_ID, "message_id": message_id})
+        res = (
+            supabase.table("user_reels")
+            .select("id, source_url, category, user_id")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        for row in res.data or []:
+            src = row.get("source_url") or ""
+            if not src:
+                continue
+            if (target_key and extract_media_key(src) == target_key) or (
+                target_norm and normalize_url_comparable(src) == target_norm
+            ):
+                return row
     except Exception:
         pass
+    return None
 
 
-def get_telegram_file_download_url(file_id: str) -> str:
-    if not TELEGRAM_BOT_TOKEN:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile"
-    with httpx.Client(timeout=30.0) as client:
-        resp = client.get(api_url, params={"file_id": file_id})
-        payload = resp.json()
-    if not isinstance(payload, dict) or not resp.is_success or not payload.get("ok"):
-        raise RuntimeError(f"Telegram getFile failed: {payload}")
-    res_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-    file_path = res_obj.get("file_path")
-    if not file_path:
-        raise RuntimeError("Telegram file_path missing")
-    return f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-
-
-def _probe_file_size(file_url: str) -> int:
+def write_platform_cookies(platform: str, tmpdir: str) -> Optional[str]:
+    b64_map = {
+        "instagram": IG_COOKIES_B64,
+        "youtube": YT_COOKIES_B64,
+        "facebook": FB_COOKIES_B64,
+        "tiktok": TT_COOKIES_B64,
+    }
+    b64_val = b64_map.get(platform) or ""
+    if not b64_val:
+        return None
     try:
-        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-            head_resp = client.head(file_url)
-            if head_resp.is_success:
-                cl = head_resp.headers.get("content-length")
-                if cl and cl.isdigit() and int(cl) > 0:
-                    return int(cl)
+        decoded = base64.b64decode(b64_val)
+        cookie_path = os.path.join(tmpdir, f"{platform}_cookies.txt")
+        with open(cookie_path, "wb") as cf:
+            cf.write(decoded)
+        return cookie_path
     except Exception:
-        pass
+        return None
 
+
+# ==================== SUPABASE STORAGE & DB HELPERS ====================
+def upload_to_supabase_storage(
+    file_path: str,
+    folder: str = "covers",
+    explicit_content_type: Optional[str] = None,
+) -> str:
+    ext = Path(file_path).suffix.lower() or ".jpg"
+    mime_type = explicit_content_type or mimetypes.guess_type(file_path)[0] or "image/jpeg"
+    object_path = f"{folder}/{uuid.uuid4().hex}{ext}"
+
+    with open(file_path, "rb") as f:
+        data = f.read()
+
+    supabase.storage.from_(THUMBNAIL_BUCKET).upload(
+        path=object_path,
+        file=data,
+        file_options={"content-type": mime_type},
+    )
+    public_url = supabase.storage.from_(THUMBNAIL_BUCKET).get_public_url(object_path)
+    return public_url if isinstance(public_url, str) else str(public_url)
+
+
+def safe_insert_user_reel(row: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Inserts into user_reels. If optional `media_type` column has not been
+    added in Supabase yet, retries cleanly without it.
+    """
     try:
-        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-            with client.stream("GET", file_url, headers={"Range": "bytes=0-0"}) as r:
-                if r.status_code in (200, 206):
-                    cr = r.headers.get("content-range", "")
-                    m = re.search(r"/(\d+)$", cr.strip())
-                    if m:
-                        return int(m.group(1))
-                    cl = r.headers.get("content-length")
-                    if r.status_code == 200 and cl and cl.isdigit() and int(cl) > 0:
-                        return int(cl)
+        res = supabase.table("user_reels").insert(row).execute()
+        if res.data:
+            return res.data[0]
+    except Exception as exc:
+        err_txt = str(exc)
+        if "media_type" in row and ("media_type" in err_txt or "PGRST204" in err_txt):
+            trimmed = {k: v for k, v in row.items() if k != "media_type"}
+            res = supabase.table("user_reels").insert(trimmed).execute()
+            if res.data:
+                return res.data[0]
+        raise
+    raise RuntimeError("Supabase insert returned no data.")
+
+
+# ==================== MEDIA THUMBNAIL & TELEGRAM HELPERS ====================
+def extract_video_thumbnail_ffmpeg(video_path: str, out_jpg_path: str) -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    for ts in ("00:00:01", "00:00:00"):
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            ts,
+            "-i",
+            video_path,
+            "-vframes",
+            "1",
+            "-q:v",
+            "3",
+            out_jpg_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25)
+            if proc.returncode == 0 and os.path.exists(out_jpg_path) and os.path.getsize(out_jpg_path) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def download_remote_thumbnail(thumb_url: str, tmpdir: str) -> Optional[str]:
+    if not thumb_url or not thumb_url.startswith("http"):
+        return None
+    try:
+        resp = requests.get(thumb_url, timeout=20)
+        if not resp.ok or not resp.content:
+            return None
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        ext = ".webp" if "webp" in ctype else ".png" if "png" in ctype else ".jpg"
+        out_path = os.path.join(tmpdir, f"remote_thumb{ext}")
+        with open(out_path, "wb") as f:
+            f.write(resp.content)
+        return out_path
     except Exception:
-        pass
-
-    return 0
+        return None
 
 
-def _stream_upstream_bytes(file_url: str, req_headers: dict[str, str] | None = None):
-    client = httpx.Client(timeout=120.0, follow_redirects=True)
-    try:
-        with client.stream("GET", file_url, headers=req_headers or {}) as upstream:
-            upstream.raise_for_status()
-            for chunk in upstream.iter_bytes(chunk_size=32768):
-                if chunk:
-                    yield chunk
-    finally:
-        client.close()
+def upload_file_to_telegram(
+    file_path: str,
+    caption: str = "",
+    is_image: bool = False,
+) -> str:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID env var.")
+
+    file_size = os.path.getsize(file_path)
+    if file_size > TG_UPLOAD_LIMIT_BYTES:
+        mb = round(file_size / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"File size ({mb} MB) Telegram Bot API 50 MB upload limit se bada hai.",
+        )
+
+    mime_type = mimetypes.guess_type(file_path)[0] or (
+        "image/jpeg" if is_image else "video/mp4"
+    )
+    safe_caption = (caption or "")[:1024]
+
+    if is_image:
+        # sendDocument preserves original quality without compression
+        endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+        field_name = "document"
+        data_payload = {"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption}
+    else:
+        endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
+        field_name = "video"
+        data_payload = {
+            "chat_id": TELEGRAM_CHANNEL_ID,
+            "caption": safe_caption,
+            "supports_streaming": "true",
+        }
+
+    with open(file_path, "rb") as f:
+        resp = requests.post(
+            endpoint,
+            data=data_payload,
+            files={field_name: (os.path.basename(file_path), f, mime_type)},
+            timeout=180,
+        )
+
+    tg_json = resp.json() if resp.content else {}
+    if not resp.ok or not tg_json.get("ok"):
+        # Fallback for videos rejected by sendVideo (e.g., unusual codec/container)
+        if not is_image:
+            with open(file_path, "rb") as f_doc:
+                doc_resp = requests.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
+                    data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption},
+                    files={"document": (os.path.basename(file_path), f_doc, mime_type)},
+                    timeout=180,
+                )
+            doc_json = doc_resp.json() if doc_resp.content else {}
+            if doc_resp.ok and doc_json.get("ok"):
+                return doc_json["result"]["document"]["file_id"]
+        desc = tg_json.get("description") or f"Telegram upload failed ({resp.status_code})"
+        raise RuntimeError(desc)
+
+    result = tg_json["result"]
+    if is_image:
+        return result["document"]["file_id"]
+    if "video" in result:
+        return result["video"]["file_id"]
+    return result["document"]["file_id"]
 
 
+def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple[str, str]:
+    now = time.time()
+    cached = _tg_file_cache.get(tg_file_id)
+    if not force_refresh and cached and cached[1] > now:
+        file_url, _ = cached
+        return file_url, urlparse(file_url).path
+
+    resp = requests.get(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
+        params={"file_id": tg_file_id},
+        timeout=20,
+    )
+    data = resp.json() if resp.content else {}
+    if not resp.ok or not data.get("ok"):
+        desc = data.get("description") or f"getFile failed ({resp.status_code})"
+        if "too big" in desc.lower():
+            raise HTTPException(
+                status_code=413,
+                detail="File 20 MB se badi hai — standard Telegram Bot API getFile limit exceed ho gayi.",
+            )
+        raise HTTPException(status_code=502, detail=f"Telegram getFile error: {desc}")
+
+    file_path = data["result"]["file_path"]
+    file_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+    _tg_file_cache[tg_file_id] = (file_url, now + TG_FILE_CACHE_TTL)
+    return file_url, file_path
+
+
+def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
+    guessed = mimetypes.guess_type(file_path or "")[0]
+    if guessed:
+        return guessed
+    media_type = str(row.get("media_type") or "").lower()
+    video_url = str(row.get("video_url") or "").lower().split("?")[0]
+    if media_type in ("image", "photo") or video_url.endswith(IMAGE_EXTS):
+        return "image/jpeg"
+    return "video/mp4"
+
+
+# ==================== DOWNLOADERS (yt-dlp + gallery-dl) ====================
+def download_video_with_ytdlp(
+    url: str,
+    output_dir: str,
+    cookies_path: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    ydl_opts: Dict[str, Any] = {
+        "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
+        "format": "best[ext=mp4][vcodec^=avc1]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        "socket_timeout": 30,
+    }
+    if cookies_path and os.path.exists(cookies_path):
+        ydl_opts["cookiefile"] = cookies_path
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if not info:
+            raise RuntimeError("Could not extract video info.")
+        if "entries" in info and info["entries"]:
+            info = next((e for e in info["entries"] if e), info)
+        downloaded = ydl.prepare_filename(info)
+
+    if not os.path.exists(downloaded):
+        base_mp4 = os.path.splitext(downloaded)[0] + ".mp4"
+        if os.path.exists(base_mp4):
+            downloaded = base_mp4
+        else:
+            candidates = sorted(
+                f for f in glob.glob(os.path.join(output_dir, "*"))
+                if os.path.isfile(f) and f.lower().endswith(VIDEO_EXTS)
+            )
+            if not candidates:
+                raise RuntimeError("There is no video file downloaded for this URL.")
+            downloaded = candidates[0]
+
+    return downloaded, info
+
+
+def download_photos_with_gallery_dl(
+    url: str,
+    output_dir: str,
+    cookies_path: Optional[str] = None,
+) -> Tuple[List[str], Dict[str, Any]]:
+    cmd = [
+        "gallery-dl",
+        "-D",
+        output_dir,
+        "--no-part",
+        "--no-input",
+        "--write-metadata",
+        "--retries",
+        "3",
+        "--http-timeout",
+        "30",
+    ]
+    if cookies_path and os.path.exists(cookies_path):
+        cmd.extend(["--cookies", cookies_path])
+    cmd.append(url)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "gallery-dl failed").strip()
+        raise RuntimeError(f"gallery-dl error: {err[:300]}")
+
+    image_files: List[str] = []
+    json_files: List[str] = []
+    for root, _, files in os.walk(output_dir):
+        for fname in sorted(files):
+            full_path = os.path.join(root, fname)
+            lower = fname.lower()
+            if lower.endswith(IMAGE_EXTS):
+                image_files.append(full_path)
+            elif lower.endswith(".json"):
+                json_files.append(full_path)
+
+    image_files.sort()
+    json_files.sort()
+
+    meta: Dict[str, Any] = {}
+    if image_files:
+        sidecar = f"{image_files[0]}.json"
+        meta_path = sidecar if os.path.exists(sidecar) else (json_files[0] if json_files else "")
+        if meta_path:
+            try:
+                with open(meta_path, "r", encoding="utf-8") as jf:
+                    meta = json.load(jf)
+            except Exception:
+                meta = {}
+
+    return image_files, meta
+
+
+def process_photo_post_via_gallery_dl(
+    url: str,
+    user_id: str,
+    category: str,
+    custom_title: Optional[str],
+    platform: str,
+    cookies_path: Optional[str],
+    tmpdir: str,
+) -> Dict[str, Any]:
+    photos_dir = os.path.join(tmpdir, "photos")
+    os.makedirs(photos_dir, exist_ok=True)
+
+    image_files, meta = download_photos_with_gallery_dl(url, photos_dir, cookies_path=cookies_path)
+    if not image_files:
+        raise HTTPException(status_code=400, detail="Is link mein koi photo nahi mili.")
+
+    raw_user = (
+        meta.get("username")
+        or (meta.get("author") or {}).get("uniqueId")
+        or (meta.get("user") or {}).get("username")
+        or platform
+    )
+    username = clean_username(str(raw_user), fallback=f"@{platform}")
+
+    raw_desc = (meta.get("description") or meta.get("title") or "").strip()
+    first_line = raw_desc.splitlines()[0] if raw_desc else ""
+    base_title = clean_caption(custom_title or first_line, username, fallback=f"{platform.title()} Photo")
+
+    total = len(image_files)
+    saved_items: List[Dict[str, Any]] = []
+
+    for idx, img_path in enumerate(image_files, start=1):
+        slide_title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
+        tg_caption = f"{username} | {category} | {slide_title}"
+        tg_file_id = upload_file_to_telegram(img_path, caption=tg_caption, is_image=True)
+
+        public_img_url = ""
+        try:
+            public_img_url = upload_to_supabase_storage(img_path, folder="photos")
+        except Exception:
+            public_img_url = ""
+
+        row = {
+            "user_id": user_id,
+            "source_url": url,
+            "ig_username": username,
+            "ai_title": slide_title,
+            "category": category,
+            "tg_file_id": tg_file_id,
+            "thumbnail_url": public_img_url,
+            "video_url": public_img_url,
+            "media_type": "image",
+        }
+        saved_items.append(safe_insert_user_reel(row))
+
+    return {
+        "status": "ok",
+        "media_type": "image",
+        "count": len(saved_items),
+        "reel": saved_items[0],
+        "items": saved_items,
+    }
+
+
+# ==================== ROUTES ====================
 @app.get("/")
-def health():
-    return {"status": "ok"}
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "service": "reelgram-backend"}
 
 
 @app.post("/api/reels/process")
-def process_reel(payload: ReelRequest):
-    url = payload.url.strip()
-    if not url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Invalid URL")
+def process_reel(payload: ProcessReelRequest):
+    url = (payload.url or "").strip()
+    if not url or not re.match(r"^https?://", url, re.I):
+        raise HTTPException(status_code=400, detail="Valid http/https URL bhejein.")
 
-    user_uuid = resolve_user_uuid(payload.user_id)
-    canonical_url = canonicalize_ig_url(url)
-    yt_id = extract_youtube_id(url)
+    user_id = (payload.user_id or "default-user").strip() or "default-user"
+    category = clean_category(payload.category)
+    platform = detect_platform(url)
 
-    try:
-        dupe_urls = [url, canonical_url]
-        if yt_id:
-            dupe_urls.extend([
-                f"https://www.youtube.com/shorts/{yt_id}",
-                f"https://www.youtube.com/watch?v={yt_id}",
-                f"https://youtu.be/{yt_id}",
-            ])
-
-        existing_dupe = (
-            supabase.table("user_reels")
-            .select("id, ai_title, category, video_url, thumbnail_url, source_url")
-            .eq("user_id", user_uuid)
-            .in_("source_url", list(set(dupe_urls)))
-            .limit(1)
-            .execute()
+    dup = find_existing_duplicate(url, user_id)
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": f"Already saved in {dup.get('category') or 'General'}."},
         )
-        if existing_dupe.data:
-            existing_row = existing_dupe.data[0]
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "duplicate_reel",
-                    "message": f"Yeh reel/video pehle se '{existing_row.get('category')}' category mein saved hai.",
-                    "existing": existing_row,
-                },
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cookies_path = write_platform_cookies(platform, tmpdir)
+
+        try:
+            # Direct gallery-dl route for TikTok photo posts
+            if platform == "tiktok" and re.search(r"/photo/\d+", url, re.I):
+                return process_photo_post_via_gallery_dl(
+                    url=url,
+                    user_id=user_id,
+                    category=category,
+                    custom_title=payload.title,
+                    platform=platform,
+                    cookies_path=cookies_path,
+                    tmpdir=tmpdir,
+                )
+
+            video_path, info = download_video_with_ytdlp(url, tmpdir, cookies_path=cookies_path)
+
+        except HTTPException:
+            raise
+        except Exception as ytdlp_err:
+            err_txt = str(ytdlp_err).lower()
+            should_try_photos = is_photo_fallback_supported(url) and (
+                "no video" in err_txt
+                or "no formats" in err_txt
+                or "unsupported url" in err_txt
+                or "/p/" in url.lower()
+                or "/photo/" in url.lower()
             )
+            if should_try_photos:
+                try:
+                    return process_photo_post_via_gallery_dl(
+                        url=url,
+                        user_id=user_id,
+                        category=category,
+                        custom_title=payload.title,
+                        platform=platform,
+                        cookies_path=cookies_path,
+                        tmpdir=tmpdir,
+                    )
+                except HTTPException:
+                    raise
+                except Exception as gdl_err:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
+                    )
+            raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:300]}")
 
-        if yt_id:
-            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_youtube_via_rapidapi(url, yt_id)
-        else:
-            video_bytes, thumb_bytes, thumb_ext, caption_context, ig_username = download_reel_media(url)
+        raw_user = info.get("uploader_id") or info.get("uploader") or info.get("channel") or platform
+        username = clean_username(str(raw_user), fallback=f"@{platform}")
+        raw_title = (payload.title or info.get("title") or info.get("description") or "").splitlines()[0]
+        final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
 
-        reel_title, category = build_manual_title_and_category(
-            custom_title=payload.title,
-            custom_category=payload.category,
-            context_text=caption_context,
-            ig_username=ig_username,
-        )
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
+        tg_caption = f"{username} | {category} | {final_title}"
+        try:
+            tg_file_id = upload_file_to_telegram(video_path, caption=tg_caption, is_image=False)
+        except HTTPException:
+            raise
+        except Exception as tg_err:
+            raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
 
-        tg_caption = (
-            f"{reel_title}\n"
-            f"Category: {category}\n"
-            f"Creator: {ig_username}\n"
-            f"Source: {canonical_url}"
-        )
-        telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
-        del video_bytes, thumb_bytes
-        gc.collect()
+        # Generate & store CORS-friendly thumbnail for Bento grid + Face Recognition
+        thumb_url = ""
+        thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+        local_thumb: Optional[str] = None
+        if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
+            local_thumb = thumb_jpg
+        elif info.get("thumbnail"):
+            local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir)
+
+        if local_thumb:
+            try:
+                thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
+            except Exception:
+                thumb_url = str(info.get("thumbnail") or "")
+        elif info.get("thumbnail"):
+            thumb_url = str(info["thumbnail"])
 
         row = {
-            "user_id": user_uuid,
-            "video_url": telegram_link,
-            "tg_file_id": tg_file_id,
-            "thumbnail_url": thumbnail_url,
-            "ai_title": reel_title,
+            "user_id": user_id,
+            "source_url": url,
+            "ig_username": username,
+            "ai_title": final_title,
             "category": category,
-            "ig_username": ig_username,
-            "source_url": canonical_url,
-        }
-        res = supabase.table("user_reels").insert(row).execute()
-        return {
-            "status": "ok",
-            "telegram_url": telegram_link,
             "tg_file_id": tg_file_id,
-            "thumbnail_url": thumbnail_url,
-            "ig_username": ig_username,
-            "source_url": canonical_url,
-            "data": res.data,
+            "thumbnail_url": thumb_url,
+            "video_url": "",
+            "media_type": "video",
         }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
+        saved = safe_insert_user_reel(row)
+        return {"status": "ok", "media_type": "video", "reel": saved}
 
 
 @app.post("/api/reels/upload")
 async def upload_reel_file(
     file: UploadFile = File(...),
-    user_id: str | None = Form(None),
-    title: str | None = Form(None),
-    category: str | None = Form(None),
-    creator: str | None = Form(None),
+    user_id: str = Form("default-user"),
+    category: str = Form("General"),
+    title: Optional[str] = Form(None),
+    creator: Optional[str] = Form(None),
 ):
-    user_uuid = resolve_user_uuid(user_id)
-    filename = (file.filename or "upload.mp4").strip()
-    content_type = (file.content_type or "").lower()
-    ext = os.path.splitext(filename)[1].lower()
+    safe_user_id = (user_id or "default-user").strip() or "default-user"
+    safe_category = clean_category(category)
+    username = clean_username(creator, fallback="@uploaded")
+    ctype = (file.content_type or "").lower()
+    ext = Path(file.filename or "").suffix.lower()
+    is_image = ctype.startswith("image/") or ext in IMAGE_EXTS
 
-    is_image = content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp"}
-    is_video = content_type.startswith("video/") or ext in {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+    if not ext:
+        ext = ".jpg" if is_image else ".mp4"
 
-    if not is_image and not is_video:
-        raise HTTPException(status_code=400, detail="Sirf Video ya Image file upload karein.")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        local_path = os.path.join(tmpdir, f"upload_{uuid.uuid4().hex}{ext}")
+        total_bytes = 0
+        with open(local_path, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 512)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > TG_UPLOAD_LIMIT_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="File 50 MB Telegram Bot API limit se badi hai.",
+                    )
+                out.write(chunk)
 
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Empty file.")
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Empty file received.")
 
-    try:
-        ffmpeg_exe = get_ffmpeg_path()
-        video_bytes = None
-        thumb_bytes = None
-        thumb_ext = "jpg"
+        fallback_title = Path(file.filename or ("Photo" if is_image else "Video")).stem
+        final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
+        tg_caption = f"{username} | {safe_category} | {final_title}"
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            in_path = os.path.join(tmpdir, f"input{ext or ('.jpg' if is_image else '.mp4')}")
-            with open(in_path, "wb") as f:
-                f.write(raw_bytes)
+        try:
+            tg_file_id = upload_file_to_telegram(local_path, caption=tg_caption, is_image=is_image)
+        except HTTPException:
+            raise
+        except Exception as tg_err:
+            raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
 
-            if is_image:
-                thumb_bytes = raw_bytes
-                thumb_ext = "png" if ext == ".png" else ("webp" if ext == ".webp" else "jpg")
-                if not ffmpeg_exe:
-                    raise RuntimeError("Photo ko video banane ke liye ffmpeg available nahi hai.")
-                out_mp4 = os.path.join(tmpdir, "photo_story.mp4")
-                video_bytes = convert_image_to_mp4(ffmpeg_exe, in_path, out_mp4, duration=5)
-            else:
-                video_bytes = raw_bytes
-                out_thumb = os.path.join(tmpdir, "thumb.jpg")
-                thumb_bytes = extract_video_thumbnail(ffmpeg_exe, in_path, out_thumb)
-
-        clean_creator = (creator or "").strip()
-        if clean_creator and not clean_creator.startswith("@"):
-            clean_creator = f"@{clean_creator}"
-        ig_username = clean_creator or "@uploaded_story"
-
-        reel_title = (title or "").strip() or os.path.splitext(filename)[0][:65] or "Uploaded Story"
-        clean_cat = normalize_category_label(category, "General")
-        thumbnail_url = upload_thumbnail_to_supabase(thumb_bytes, thumb_ext, user_uuid)
-
-        tg_caption = f"{reel_title}\nCategory: {clean_cat}\nCreator: {ig_username}"
-        telegram_link, tg_file_id = send_video_to_telegram(video_bytes, tg_caption)
-        del video_bytes, thumb_bytes, raw_bytes
-        gc.collect()
+        thumb_url = ""
+        video_url = ""
+        if is_image:
+            try:
+                thumb_url = upload_to_supabase_storage(
+                    local_path, folder="photos", explicit_content_type=file.content_type
+                )
+                video_url = thumb_url
+            except Exception:
+                thumb_url = ""
+        else:
+            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+            if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
+                try:
+                    thumb_url = upload_to_supabase_storage(thumb_jpg, folder="covers")
+                except Exception:
+                    thumb_url = ""
 
         row = {
-            "user_id": user_uuid,
-            "video_url": telegram_link,
-            "tg_file_id": tg_file_id,
-            "thumbnail_url": thumbnail_url,
-            "ai_title": reel_title[:80],
-            "category": clean_cat,
-            "ig_username": ig_username,
+            "user_id": safe_user_id,
             "source_url": "",
+            "ig_username": username,
+            "ai_title": final_title,
+            "category": safe_category,
+            "tg_file_id": tg_file_id,
+            "thumbnail_url": thumb_url,
+            "video_url": video_url,
+            "media_type": "image" if is_image else "video",
         }
-        res = supabase.table("user_reels").insert(row).execute()
-        return {"status": "ok", "data": res.data}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+        saved = safe_insert_user_reel(row)
+        return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
+
+
+@app.api_route("/api/reels/{reel_id}/stream", methods=["GET", "HEAD"])
+def stream_reel(reel_id: str, request: Request):
+    res = supabase.table("user_reels").select("*").eq("id", reel_id).limit(1).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Reel not found.")
+
+    row = res.data[0]
+    tg_file_id = (row.get("tg_file_id") or "").strip()
+    if not tg_file_id:
+        fallback_url = (row.get("video_url") or row.get("thumbnail_url") or "").strip()
+        if fallback_url.startswith("http"):
+            return RedirectResponse(url=fallback_url)
+        raise HTTPException(status_code=404, detail="Media file not found.")
+
+    range_header = request.headers.get("range")
+    req_headers = {"Range": range_header} if range_header else {}
+
+    tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
+    upstream = requests.get(tg_url, headers=req_headers, stream=True, timeout=60)
+
+    # Refresh expired Telegram file path once automatically
+    if upstream.status_code in (401, 403, 404):
+        upstream.close()
+        tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
+        upstream = requests.get(tg_url, headers=req_headers, stream=True, timeout=60)
+
+    if upstream.status_code not in (200, 206):
+        status = upstream.status_code
+        upstream.close()
+        raise HTTPException(status_code=502, detail=f"Telegram stream error ({status})")
+
+    content_type = detect_content_type(tg_path, row)
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=86400",
+    }
+    for h in ("Content-Range", "Content-Length"):
+        if h in upstream.headers:
+            resp_headers[h] = upstream.headers[h]
+
+    if request.method == "HEAD":
+        upstream.close()
+        return Response(status_code=upstream.status_code, media_type=content_type, headers=resp_headers)
+
+    def iter_bytes():
+        try:
+            for chunk in upstream.iter_content(chunk_size=1024 * 256):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(
+        iter_bytes(),
+        status_code=upstream.status_code,
+        media_type=content_type,
+        headers=resp_headers,
+    )
 
 
 @app.patch("/api/reels/{reel_id}/category")
-def update_reel_category(reel_id: str, payload: CategoryUpdateRequest):
-    new_category = normalize_category_label(payload.category, "")
-    if not new_category:
-        raise HTTPException(status_code=400, detail="Category cannot be empty")
-
-    try:
-        query = supabase.table("user_reels").select("*").eq("id", reel_id)
-        if payload.user_id and payload.user_id != "default-user":
-            query = query.eq("user_id", resolve_user_uuid(payload.user_id))
-        existing = query.execute().data or []
-        if not existing:
-            raise HTTPException(status_code=404, detail="Reel not found")
-
-        update_query = supabase.table("user_reels").update({"category": new_category}).eq("id", reel_id)
-        if payload.user_id and payload.user_id != "default-user":
-            update_query = update_query.eq("user_id", resolve_user_uuid(payload.user_id))
-        updated = update_query.execute().data or []
-
-        return {
-            "status": "ok",
-            "id": reel_id,
-            "category": new_category,
-            "data": updated,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Category update failed: {str(e)}")
-
-
-@app.get("/api/reels/{reel_id}/stream")
-def stream_reel(reel_id: str, request: Request):
-    try:
-        res = supabase.table("user_reels").select("*").eq("id", reel_id).execute()
-        rows = res.data or []
-        if not rows:
-            raise HTTPException(status_code=404, detail="Reel not found")
-
-        reel = rows[0]
-        file_id = (reel.get("tg_file_id") or "").strip()
-        if not file_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Is reel ka Telegram file_id save nahi hai. Naya reel add karein.",
-            )
-
-        file_url = get_telegram_file_download_url(file_id)
-        total_size = _probe_file_size(file_url)
-        range_header = request.headers.get("range")
-
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "no-cache",
-        }
-
-        if range_header and total_size > 0:
-            match = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
-            if match:
-                start = int(match.group(1))
-                end = int(match.group(2)) if match.group(2) else total_size - 1
-                end = min(end, total_size - 1)
-                if start <= end:
-                    chunk_len = end - start + 1
-                    headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
-                    headers["Content-Length"] = str(chunk_len)
-                    return StreamingResponse(
-                        _stream_upstream_bytes(file_url, {"Range": f"bytes={start}-{end}"}),
-                        status_code=206,
-                        media_type="video/mp4",
-                        headers=headers,
-                    )
-
-        if total_size > 0:
-            headers["Content-Length"] = str(total_size)
-
-        return StreamingResponse(
-            _stream_upstream_bytes(file_url),
-            status_code=200,
-            media_type="video/mp4",
-            headers=headers,
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Stream error: {str(e)}")
+def update_reel_category(reel_id: str, payload: UpdateCategoryRequest):
+    new_cat = clean_category(payload.category)
+    res = (
+        supabase.table("user_reels")
+        .update({"category": new_cat})
+        .eq("id", reel_id)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Reel not found.")
+    return {"status": "ok", "id": reel_id, "category": new_cat}
 
 
 @app.delete("/api/reels/{reel_id}")
-def delete_reel(reel_id: str, user_id: str):
-    resolved_uid = resolve_user_uuid(user_id)
-    try:
-        existing = (
-            supabase.table("user_reels")
-            .select("*")
-            .eq("id", reel_id)
-            .eq("user_id", resolved_uid)
-            .execute()
-        )
-        rows = existing.data or []
-        if not rows:
-            raise HTTPException(status_code=404, detail="Reel not found")
-
-        reel_row = rows[0]
-        delete_telegram_message_if_possible(reel_row.get("video_url"))
-
-        supabase.table("user_reels").delete().eq("id", reel_id).eq("user_id", resolved_uid).execute()
-        return {"status": "ok", "deleted_id": reel_id}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
+def delete_reel(reel_id: str, user_id: Optional[str] = Query(default=None)):
+    # Note: Strict multi-user lock ke liye `.eq("user_id", user_id)` lagaya ja sakta hai.
+    # Abhi flexible rakha hai taaki Extension UUID aur Guest workspace dono delete kar sakein.
+    res = supabase.table("user_reels").delete().eq("id", reel_id).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Reel not found.")
+    return {"status": "ok", "deleted_id": reel_id}
