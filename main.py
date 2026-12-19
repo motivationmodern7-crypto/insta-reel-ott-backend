@@ -1,5 +1,6 @@
 import base64
 import glob
+import html as html_lib
 import json
 import mimetypes
 import os
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -40,6 +42,7 @@ IG_COOKIES_B64 = (os.getenv("IG_COOKIES_B64") or "").strip()
 YT_COOKIES_B64 = (os.getenv("YT_COOKIES_B64") or "").strip()
 FB_COOKIES_B64 = (os.getenv("FB_COOKIES_B64") or "").strip()
 TT_COOKIES_B64 = (os.getenv("TT_COOKIES_B64") or "").strip()
+PH_COOKIES_B64 = (os.getenv("PH_COOKIES_B64") or "").strip()
 
 ALLOWED_ORIGINS_ENV = (os.getenv("ALLOWED_ORIGINS") or "*").strip()
 ALLOWED_ORIGINS = (
@@ -48,16 +51,21 @@ ALLOWED_ORIGINS = (
     else [o.strip() for o in ALLOWED_ORIGINS_ENV.split(",") if o.strip()]
 )
 
-TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024  # Standard Bot API multipart upload limit
+TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY env var.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.1.0")
+app = FastAPI(title="Reelgram Backend API", version="2.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,9 +76,8 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-# Short-lived in-memory cache for Telegram file URLs so scrub/Range requests stay fast
 _tg_file_cache: Dict[str, Tuple[str, float]] = {}
-TG_FILE_CACHE_TTL = 1800  # 30 minutes
+TG_FILE_CACHE_TTL = 1800
 
 
 # ==================== SCHEMAS ====================
@@ -106,11 +113,31 @@ def clean_username(raw: Optional[str], fallback: str = "@reelgram_creator") -> s
     return f"@{txt}"
 
 
+def extract_pornhub_key(raw_url: str) -> str:
+    m = re.search(
+        r"pornhub(?:premium)?\.(?:com|org|net)/(?:shorties/|embed/|(?:view_video\.php|video/show)\?(?:.*&)?viewkey=)([A-Za-z0-9]+)",
+        raw_url or "",
+        re.I,
+    )
+    return m.group(1) if m else ""
+
+
+def detect_platform(url: str) -> str:
+    host = (urlparse(url).netloc or "").lower()
+    if "instagram.com" in host or "instagr.am" in host:
+        return "instagram"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "youtube"
+    if "tiktok.com" in host:
+        return "tiktok"
+    if "facebook.com" in host or "fb.watch" in host or "fb.com" in host:
+        return "facebook"
+    if "pornhub." in host or "pornhubpremium." in host:
+        return "pornhub"
+    return "other"
+
+
 def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
-    """
-    Picks the real @username / creator name and skips numeric IDs
-    (e.g., Instagram `uploader_id` pk and TikTok numeric `uploader_id`).
-    """
     candidates: List[Optional[str]] = []
 
     if platform == "tiktok" and url:
@@ -119,7 +146,6 @@ def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
             candidates.append(m.group(1))
 
     if platform == "instagram":
-        # yt-dlp instagram: channel=username, uploader=full_name, uploader_id=numeric pk
         candidates.extend([
             info.get("channel"),
             info.get("uploader"),
@@ -127,7 +153,6 @@ def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
             info.get("uploader_id"),
         ])
     elif platform == "tiktok":
-        # yt-dlp tiktok: uploader=handle, channel=display name, uploader_id=numeric id
         candidates.extend([
             info.get("uploader"),
             info.get("creator"),
@@ -139,6 +164,13 @@ def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
             info.get("uploader_id"),
             info.get("uploader"),
             info.get("channel"),
+        ])
+    elif platform == "pornhub":
+        candidates.extend([
+            info.get("uploader"),
+            info.get("channel"),
+            info.get("creator"),
+            info.get("uploader_id"),
         ])
     else:
         candidates.extend([
@@ -169,19 +201,6 @@ def clean_caption(raw_title: Optional[str], username: str, fallback: str = "Unti
     return (title or fallback)[:180]
 
 
-def detect_platform(url: str) -> str:
-    host = (urlparse(url).netloc or "").lower()
-    if "instagram.com" in host or "instagr.am" in host:
-        return "instagram"
-    if "youtube.com" in host or "youtu.be" in host:
-        return "youtube"
-    if "tiktok.com" in host:
-        return "tiktok"
-    if "facebook.com" in host or "fb.watch" in host or "fb.com" in host:
-        return "facebook"
-    return "other"
-
-
 def is_photo_fallback_supported(url: str) -> bool:
     u = (url or "").lower()
     if re.search(r"instagram\.com/(?:p|reel|reels)/[a-z0-9_-]+", u):
@@ -208,6 +227,10 @@ def extract_media_key(raw_url: str) -> str:
     m_tt = re.search(r"tiktok\.com/(?:@[^/]*/)?(?:video|photo)/(\d+)", u, re.I)
     if m_tt:
         return f"tt:{m_tt.group(1)}"
+
+    ph_key = extract_pornhub_key(u)
+    if ph_key:
+        return f"ph:{ph_key.lower()}"
 
     parsed = urlparse(u)
     clean_path = parsed.path.rstrip("/").lower()
@@ -249,6 +272,7 @@ def write_platform_cookies(platform: str, tmpdir: str) -> Optional[str]:
         "youtube": YT_COOKIES_B64,
         "facebook": FB_COOKIES_B64,
         "tiktok": TT_COOKIES_B64,
+        "pornhub": PH_COOKIES_B64,
     }
     b64_val = b64_map.get(platform) or ""
     if not b64_val:
@@ -286,10 +310,6 @@ def upload_to_supabase_storage(
 
 
 def safe_insert_user_reel(row: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Inserts into user_reels. If optional `media_type` column has not been
-    added in Supabase yet, retries cleanly without it.
-    """
     try:
         res = supabase.table("user_reels").insert(row).execute()
         if res.data:
@@ -305,7 +325,7 @@ def safe_insert_user_reel(row: Dict[str, Any]) -> Dict[str, Any]:
     raise RuntimeError("Supabase insert returned no data.")
 
 
-# ==================== MEDIA THUMBNAIL & TELEGRAM HELPERS ====================
+# ==================== THUMBNAIL & TELEGRAM HELPERS ====================
 def extract_video_thumbnail_ffmpeg(video_path: str, out_jpg_path: str) -> bool:
     if not shutil.which("ffmpeg"):
         return False
@@ -332,11 +352,15 @@ def extract_video_thumbnail_ffmpeg(video_path: str, out_jpg_path: str) -> bool:
     return False
 
 
-def download_remote_thumbnail(thumb_url: str, tmpdir: str) -> Optional[str]:
+def download_remote_thumbnail(
+    thumb_url: str,
+    tmpdir: str,
+    headers: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
     if not thumb_url or not thumb_url.startswith("http"):
         return None
     try:
-        resp = requests.get(thumb_url, timeout=20)
+        resp = requests.get(thumb_url, headers=headers or {}, timeout=20)
         if not resp.ok or not resp.content:
             return None
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -454,10 +478,277 @@ def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
     return "video/mp4"
 
 
-# ==================== DOWNLOADERS (yt-dlp + gallery-dl) ====================
-def download_video_with_ytdlp(
-    url: str,
+# ==================== PORNHUB SHORTIES DIRECT FALLBACK ====================
+def _extract_balanced_arrays(text: str, key_marker: str) -> List[List[Any]]:
+    results: List[List[Any]] = []
+    pos = 0
+    while True:
+        idx = text.find(key_marker, pos)
+        if idx == -1:
+            break
+        colon_idx = text.find(":", idx + len(key_marker))
+        arr_start = text.find("[", colon_idx if colon_idx != -1 else idx)
+        if arr_start == -1 or arr_start - idx > 40:
+            pos = idx + len(key_marker)
+            continue
+        depth = 0
+        in_str = False
+        esc = False
+        arr_end = -1
+        for i in range(arr_start, min(len(text), arr_start + 150000)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    arr_end = i + 1
+                    break
+        if arr_end != -1:
+            blob = text[arr_start:arr_end]
+            try:
+                parsed = json.loads(blob)
+                if isinstance(parsed, list):
+                    results.append(parsed)
+            except Exception:
+                pass
+        pos = idx + len(key_marker)
+    return results
+
+
+def _parse_quality_num(raw_q: Any) -> int:
+    if isinstance(raw_q, list):
+        nums = [int(x) for x in raw_q if str(x).isdigit()]
+        return max(nums) if nums else 0
+    m = re.search(r"(\d{3,4})", str(raw_q or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _collect_media_candidates(
+    media_defs: List[Dict[str, Any]],
+    session: requests.Session,
+) -> List[Tuple[str, str, int]]:
+    flat_entries: List[Dict[str, Any]] = []
+    seen_remote = set()
+
+    for entry in media_defs:
+        if not isinstance(entry, dict):
+            continue
+        vurl = str(entry.get("videoUrl") or "").replace("\\/", "/").strip()
+        if not vurl.startswith("http"):
+            continue
+        if entry.get("remote") is True and vurl not in seen_remote:
+            seen_remote.add(vurl)
+            try:
+                r = session.get(vurl, timeout=15)
+                if r.ok:
+                    data = r.json()
+                    if isinstance(data, list):
+                        flat_entries.extend(x for x in data if isinstance(x, dict))
+                        continue
+            except Exception:
+                continue
+        flat_entries.append(entry)
+
+    mp4_list: List[Tuple[str, str, int]] = []
+    hls_list: List[Tuple[str, str, int]] = []
+    seen_urls = set()
+
+    for entry in flat_entries:
+        vurl = str(entry.get("videoUrl") or "").replace("\\/", "/").strip()
+        if not vurl.startswith("http") or vurl in seen_urls:
+            continue
+        seen_urls.add(vurl)
+        fmt = str(entry.get("format") or "").lower()
+        q = _parse_quality_num(entry.get("quality"))
+        low_url = vurl.lower().split("?")[0]
+
+        if fmt == "mp4" or low_url.endswith(".mp4"):
+            mp4_list.append((vurl, "mp4", q))
+        elif fmt == "hls" or ".m3u8" in vurl.lower():
+            hls_list.append((vurl, "hls", q))
+
+    # Prefer <= 1080p highest quality first (Telegram limits: 50 MB upload / 20 MB getFile)
+    def sort_key(item: Tuple[str, str, int]) -> Tuple[int, int]:
+        q = item[2]
+        under_cap = 1 if (0 < q <= 1080 or q == 0) else 0
+        return (under_cap, q if q <= 1080 else -q)
+
+    mp4_list.sort(key=sort_key, reverse=True)
+    hls_list.sort(key=sort_key, reverse=True)
+    return mp4_list + hls_list
+
+
+def _download_hls_with_ffmpeg(m3u8_url: str, out_mp4: str, referer: str) -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    hdrs = f"User-Agent: {BROWSER_UA}\r\nReferer: {referer}\r\n"
+    attempts = [
+        ["ffmpeg", "-y", "-headers", hdrs, "-i", m3u8_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_mp4],
+        ["ffmpeg", "-y", "-headers", hdrs, "-i", m3u8_url, "-c", "copy", "-movflags", "+faststart", out_mp4],
+    ]
+    for cmd in attempts:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=120)
+            if proc.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def download_pornhub_direct_fallback(
+    ph_key: str,
+    original_url: str,
     output_dir: str,
+    cookies_path: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": BROWSER_UA,
+        "Referer": "https://www.pornhub.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    session.cookies.set("accessAgeDisclaimerPH", "1", domain=".pornhub.com")
+
+    if cookies_path and os.path.exists(cookies_path):
+        try:
+            jar = MozillaCookieJar(cookies_path)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            session.cookies.update(jar)
+        except Exception:
+            pass
+
+    page_candidates = [
+        original_url,
+        f"https://www.pornhub.com/embed/{ph_key}",
+        f"https://www.pornhub.com/view_video.php?viewkey={ph_key}",
+        f"https://www.pornhub.com/shorties/{ph_key}",
+    ]
+    seen_pages = set()
+    ordered_pages = []
+    for p in page_candidates:
+        if p and p not in seen_pages:
+            seen_pages.add(p)
+            ordered_pages.append(p)
+
+    all_media_defs: List[Dict[str, Any]] = []
+    meta_title = ""
+    meta_thumb = ""
+    meta_uploader = ""
+    last_err = ""
+
+    for page_url in ordered_pages:
+        try:
+            resp = session.get(page_url, timeout=25)
+            if not resp.ok or not resp.text:
+                last_err = f"HTTP {resp.status_code} on {page_url}"
+                continue
+            page_html = resp.text
+
+            if not meta_title:
+                m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+                if not m_t:
+                    m_t = re.search(r"<title[^>]*>([^<]+)</title>", page_html, re.I)
+                if m_t:
+                    cleaned_t = html_lib.unescape(m_t.group(1)).strip()
+                    meta_title = re.sub(r"\s*[-|]\s*Pornhub(?:\.com)?\s*$", "", cleaned_t, flags=re.I).strip()
+
+            if not meta_thumb:
+                m_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+                if m_img:
+                    meta_thumb = html_lib.unescape(m_img.group(1)).strip()
+
+            if not meta_uploader:
+                m_u = re.search(r'"author"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)"', page_html, re.I)
+                if not m_u:
+                    m_u = re.search(r'/(?:model|pornstar|channels|users)/([A-Za-z0-9_.-]+)', page_html)
+                if m_u:
+                    meta_uploader = html_lib.unescape(m_u.group(1)).strip()
+
+            arrays = _extract_balanced_arrays(page_html, '"mediaDefinitions"')
+            for arr in arrays:
+                all_media_defs.extend(x for x in arr if isinstance(x, dict))
+
+            if all_media_defs:
+                break
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not all_media_defs:
+        raise RuntimeError(f"Pornhub mediaDefinitions not found ({last_err or 'no matching JSON'})")
+
+    candidates = _collect_media_candidates(all_media_defs, session)
+    if not candidates:
+        raise RuntimeError("No playable MP4 or HLS stream URLs found in Pornhub page.")
+
+    out_path = os.path.join(output_dir, f"ph_{ph_key}.mp4")
+
+    for media_url, fmt, _ in candidates:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except Exception:
+                pass
+
+        if fmt == "mp4":
+            try:
+                with session.get(media_url, stream=True, timeout=60) as dl:
+                    if not dl.ok:
+                        last_err = f"MP4 HTTP {dl.status_code}"
+                        continue
+                    cl = int(dl.headers.get("Content-Length") or 0)
+                    if cl > TG_UPLOAD_LIMIT_BYTES:
+                        last_err = f"MP4 too large ({round(cl / (1024 * 1024), 1)} MB)"
+                        continue
+                    total = 0
+                    too_big = False
+                    with open(out_path, "wb") as f:
+                        for chunk in dl.iter_content(chunk_size=1024 * 256):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > TG_UPLOAD_LIMIT_BYTES:
+                                too_big = True
+                                break
+                            f.write(chunk)
+                    if not too_big and total > 0:
+                        return out_path, {
+                            "title": meta_title,
+                            "thumbnail": meta_thumb,
+                            "uploader": meta_uploader,
+                        }
+                    last_err = "Downloaded MP4 exceeded 50 MB limit"
+            except Exception as exc:
+                last_err = str(exc)
+        else:
+            if _download_hls_with_ffmpeg(media_url, out_path, "https://www.pornhub.com/"):
+                if os.path.getsize(out_path) <= TG_UPLOAD_LIMIT_BYTES:
+                    return out_path, {
+                        "title": meta_title,
+                        "thumbnail": meta_thumb,
+                        "uploader": meta_uploader,
+                    }
+                last_err = "HLS remuxed MP4 exceeded 50 MB limit"
+
+    raise RuntimeError(f"Pornhub direct fallback failed ({last_err or 'all streams failed'})")
+
+
+# ==================== DOWNLOADERS (yt-dlp + gallery-dl) ====================
+def _run_ytdlp_single(
+    target_url: str,
+    output_dir: str,
+    platform: str,
     cookies_path: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     ydl_opts: Dict[str, Any] = {
@@ -470,11 +761,17 @@ def download_video_with_ytdlp(
         "retries": 3,
         "socket_timeout": 30,
     }
+    if platform == "pornhub":
+        ydl_opts["http_headers"] = {
+            "User-Agent": BROWSER_UA,
+            "Referer": "https://www.pornhub.com/",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
     if cookies_path and os.path.exists(cookies_path):
         ydl_opts["cookiefile"] = cookies_path
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        info = ydl.extract_info(target_url, download=True)
         if not info:
             raise RuntimeError("Could not extract video info.")
         if "entries" in info and info["entries"]:
@@ -495,6 +792,48 @@ def download_video_with_ytdlp(
             downloaded = candidates[0]
 
     return downloaded, info
+
+
+def download_video_with_ytdlp(
+    url: str,
+    output_dir: str,
+    platform: str,
+    cookies_path: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    if platform == "pornhub":
+        ph_key = extract_pornhub_key(url)
+        if ph_key:
+            is_shortie = "/shorties/" in url.lower()
+            raw_targets = (
+                [
+                    f"https://www.pornhub.com/embed/{ph_key}",
+                    f"https://www.pornhub.com/view_video.php?viewkey={ph_key}",
+                    url,
+                ]
+                if is_shortie
+                else [
+                    url,
+                    f"https://www.pornhub.com/embed/{ph_key}",
+                    f"https://www.pornhub.com/view_video.php?viewkey={ph_key}",
+                ]
+            )
+            seen = set()
+            targets = [t for t in raw_targets if t and not (t in seen or seen.add(t))]
+
+            last_exc: Optional[Exception] = None
+            for target in targets:
+                try:
+                    return _run_ytdlp_single(target, output_dir, platform, cookies_path=cookies_path)
+                except Exception as exc:
+                    last_exc = exc
+
+            # Direct HTML mediaDefinitions fallback when yt-dlp fails on Shorties
+            try:
+                return download_pornhub_direct_fallback(ph_key, url, output_dir, cookies_path=cookies_path)
+            except Exception as fb_exc:
+                raise RuntimeError(f"yt-dlp error: {last_exc}; fallback error: {fb_exc}")
+
+    return _run_ytdlp_single(url, output_dir, platform, cookies_path=cookies_path)
 
 
 def download_photos_with_gallery_dl(
@@ -619,7 +958,7 @@ def process_photo_post_via_gallery_dl(
 @app.get("/")
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "reelgram-backend"}
+    return {"status": "ok", "service": "reelgram-backend", "version": "2.2.0"}
 
 
 @app.post("/api/reels/process")
@@ -654,7 +993,9 @@ def process_reel(payload: ProcessReelRequest):
                     tmpdir=tmpdir,
                 )
 
-            video_path, info = download_video_with_ytdlp(url, tmpdir, cookies_path=cookies_path)
+            video_path, info = download_video_with_ytdlp(
+                url, tmpdir, platform=platform, cookies_path=cookies_path
+            )
 
         except HTTPException:
             raise
@@ -685,7 +1026,7 @@ def process_reel(payload: ProcessReelRequest):
                         status_code=400,
                         detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
                     )
-            raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:300]}")
+            raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
 
         username = pick_best_username(info, url, platform)
         raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
@@ -703,10 +1044,12 @@ def process_reel(payload: ProcessReelRequest):
         thumb_url = ""
         thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
         local_thumb: Optional[str] = None
+        thumb_headers = {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"} if platform == "pornhub" else None
+
         if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
             local_thumb = thumb_jpg
         elif info.get("thumbnail"):
-            local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir)
+            local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir, headers=thumb_headers)
 
         if local_thumb:
             try:
@@ -848,6 +1191,11 @@ def fix_numeric_usernames(limit: int = Query(default=20, ge=1, le=100)):
                     "noplaylist": True,
                     "socket_timeout": 20,
                 }
+                if platform == "pornhub":
+                    ydl_opts["http_headers"] = {
+                        "User-Agent": BROWSER_UA,
+                        "Referer": "https://www.pornhub.com/",
+                    }
                 if cookie_cache[platform]:
                     ydl_opts["cookiefile"] = cookie_cache[platform]
                 try:
