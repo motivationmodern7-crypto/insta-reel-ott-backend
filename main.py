@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from http.cookiejar import MozillaCookieJar
@@ -71,7 +72,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.4.0")
+app = FastAPI(title="Reelgram Backend API", version="2.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -82,14 +83,58 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-# Pooled keep-alive session for fast Telegram Range streaming & getFile calls
-_tg_session = requests.Session()
-_tg_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=1)
-_tg_session.mount("https://", _tg_adapter)
-_tg_session.mount("http://", _tg_adapter)
+# Thread-local keep-alive HTTP sessions (thread-safe for concurrent Range streams)
+_tg_local = threading.local()
+_cache_lock = threading.Lock()
 
 _tg_file_cache: Dict[str, Tuple[str, float]] = {}
-TG_FILE_CACHE_TTL = 1800
+TG_FILE_CACHE_TTL = 1800  # 30 minutes
+
+_reel_row_cache: Dict[str, Tuple[Dict[str, Any], float]] = {}
+REEL_ROW_CACHE_TTL = 300  # 5 minutes
+REEL_ROW_CACHE_MAX = 500
+
+
+def get_tg_session() -> requests.Session:
+    session = getattr(_tg_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=12, max_retries=1)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _tg_local.session = session
+    return session
+
+
+def get_reel_row_cached(reel_id: str) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    key = str(reel_id)
+    with _cache_lock:
+        cached = _reel_row_cache.get(key)
+        if cached and cached[1] > now:
+            return cached[0]
+
+    res = (
+        supabase.table("user_reels")
+        .select("id, tg_file_id, video_url, thumbnail_url, media_type")
+        .eq("id", reel_id)
+        .limit(1)
+        .execute()
+    )
+    if not res.data:
+        return None
+
+    row = res.data[0]
+    with _cache_lock:
+        if len(_reel_row_cache) >= REEL_ROW_CACHE_MAX:
+            _reel_row_cache.clear()
+        _reel_row_cache[key] = (row, now + REEL_ROW_CACHE_TTL)
+    return row
+
+
+def invalidate_reel_cache(reel_id: str) -> None:
+    with _cache_lock:
+        _reel_row_cache.pop(str(reel_id), None)
 
 
 # ==================== SCHEMAS ====================
@@ -392,11 +437,9 @@ def _build_scale_args(width: int, height: int, max_dim: Optional[int]) -> List[s
         return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
     even_max = max(2, (max_dim // 2) * 2)
     if width > height:
-        # Landscape: cap height without upscaling
         if height > even_max:
             return ["-vf", f"scale=-2:{even_max}"]
     else:
-        # Portrait/square: cap width without upscaling
         if width > even_max:
             return ["-vf", f"scale={even_max}:-2"]
     return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
@@ -404,11 +447,9 @@ def _build_scale_args(width: int, height: int, max_dim: Optional[int]) -> List[s
 
 def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     """
-    Preserves original video quality as much as possible:
-    1) <= 19.2 MB & H.264/yuv420p -> lossless remux with +faststart (ZERO re-encode).
-    2) <= 19.2 MB & non-H.264 -> original resolution with high-quality CRF 20.
-    3) > 19.2 MB -> max bitrate allowed under Telegram's 20 MB getFile cap (up to 8000 kbps),
-       keeping 1080p whenever bitrate allows, using capped CRF 20 (with 2-pass fallback).
+    Preserves original video quality while ensuring instant playback (+faststart)
+    on both Android & iPhone and staying within Telegram's 20 MB getFile cap.
+    Uses `-threads 1` to keep RAM safe on Render free tier.
     """
     file_size = os.path.getsize(video_path)
     if not shutil.which("ffmpeg"):
@@ -457,7 +498,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             pass
         return video_path
 
-    # Path 2: Already under 19.2 MB, only convert codec at original resolution with CRF 20
+    # Path 2: Under 19.2 MB, only transcode incompatible codec at original resolution (CRF 20)
     if file_size <= TG_STREAM_SAFE_BYTES and not codec_ok:
         audio_args = (
             ["-c:a", "copy"]
@@ -478,7 +519,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             "-crf",
             "20",
             "-threads",
-            "2",
+            "1",
             "-pix_fmt",
             "yuv420p",
             *audio_args,
@@ -496,9 +537,8 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
                 return crf_path
         except Exception:
             pass
-        # If CRF 20 overshot 19.2 MB, fall through to budget-aware Path 3
 
-    # Path 3: File > 19.2 MB (or Path 2 overshoot) — keep max quality within 19.2 MB
+    # Path 3: File > 19.2 MB — keep max quality within 19.2 MB budget
     if duration > 1.0:
         total_kbps = int((TG_TARGET_BYTES * 8) / duration / 1000)
     else:
@@ -519,7 +559,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     video_kbps = max(350, min(8000, total_kbps - reserved_audio_kbps))
 
-    # Keep resolution as sharp as the bitrate budget supports
     if video_kbps >= 2200:
         max_dim: Optional[int] = 1080
     elif video_kbps >= 1100:
@@ -529,7 +568,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     vf_args = _build_scale_args(width, height, max_dim)
 
-    # Attempt A: Single-pass capped CRF 20 (fast + crisp)
+    # Attempt A: Single-pass capped CRF 20
     opt_path = os.path.join(tmpdir, f"opt_{uuid.uuid4().hex}.mp4")
     cmd_crf = [
         "ffmpeg",
@@ -548,7 +587,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-bufsize",
         f"{video_kbps * 2}k",
         "-threads",
-        "2",
+        "1",
         "-pix_fmt",
         "yuv420p",
         *audio_args,
@@ -567,7 +606,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     except Exception:
         pass
 
-    # Attempt B: Two-pass encode to hit budget precisely without crushing motion scenes
+    # Attempt B: Two-pass encode to hit budget cleanly
     safe_video_kbps = max(300, int(video_kbps * 0.92))
     pass_log = os.path.join(tmpdir, f"x264pass_{uuid.uuid4().hex}")
     opt2_path = os.path.join(tmpdir, f"opt2_{uuid.uuid4().hex}.mp4")
@@ -584,7 +623,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-bufsize",
         f"{safe_video_kbps * 2}k",
         "-threads",
-        "2",
+        "1",
         "-pix_fmt",
         "yuv420p",
         "-passlogfile",
@@ -693,6 +732,7 @@ def upload_file_to_telegram(
         "image/jpeg" if is_image else "video/mp4"
     )
     safe_caption = (caption or "")[:1024]
+    tg_session = get_tg_session()
 
     if is_image:
         endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
@@ -708,7 +748,7 @@ def upload_file_to_telegram(
         }
 
     with open(file_path, "rb") as f:
-        resp = _tg_session.post(
+        resp = tg_session.post(
             endpoint,
             data=data_payload,
             files={field_name: (os.path.basename(file_path), f, mime_type)},
@@ -719,7 +759,7 @@ def upload_file_to_telegram(
     if not resp.ok or not tg_json.get("ok"):
         if not is_image:
             with open(file_path, "rb") as f_doc:
-                doc_resp = _tg_session.post(
+                doc_resp = tg_session.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
                     data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption},
                     files={"document": (os.path.basename(file_path), f_doc, mime_type)},
@@ -741,12 +781,14 @@ def upload_file_to_telegram(
 
 def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple[str, str]:
     now = time.time()
-    cached = _tg_file_cache.get(tg_file_id)
-    if not force_refresh and cached and cached[1] > now:
-        file_url, _ = cached
-        return file_url, urlparse(file_url).path
+    if not force_refresh:
+        with _cache_lock:
+            cached = _tg_file_cache.get(tg_file_id)
+            if cached and cached[1] > now:
+                file_url, _ = cached
+                return file_url, urlparse(file_url).path
 
-    resp = _tg_session.get(
+    resp = get_tg_session().get(
         f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
         params={"file_id": tg_file_id},
         timeout=20,
@@ -763,13 +805,19 @@ def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple
 
     file_path = data["result"]["file_path"]
     file_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-    _tg_file_cache[tg_file_id] = (file_url, now + TG_FILE_CACHE_TTL)
+    with _cache_lock:
+        if len(_tg_file_cache) >= REEL_ROW_CACHE_MAX:
+            _tg_file_cache.clear()
+        _tg_file_cache[tg_file_id] = (file_url, now + TG_FILE_CACHE_TTL)
     return file_url, file_path
 
 
 def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
-    guessed = mimetypes.guess_type(file_path or "")[0]
-    if guessed:
+    """
+    Strict media MIME detection so iOS Safari never receives application/octet-stream.
+    """
+    guessed = (mimetypes.guess_type(file_path or "")[0] or "").lower()
+    if guessed.startswith("video/") or guessed.startswith("image/"):
         return guessed
     media_type = str(row.get("media_type") or "").lower()
     video_url = str(row.get("video_url") or "").lower().split("?")[0]
@@ -878,7 +926,6 @@ def _collect_media_candidates(
         elif fmt == "hls" or ".m3u8" in vurl.lower():
             hls_list.append((vurl, "hls", q))
 
-    # Prefer up to 1080p highest quality first
     def sort_key(item: Tuple[str, str, int]) -> Tuple[int, int]:
         q = item[2]
         under_1080 = 1 if (0 < q <= 1080 or q == 0) else 0
@@ -1266,7 +1313,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
     }
@@ -1339,7 +1386,6 @@ def process_reel(payload: ProcessReelRequest):
                     )
             raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
 
-        # Lossless remux when <= 19.2 MB H.264; high-quality CRF / max bitrate only when needed
         video_path = optimize_video_for_fast_stream(video_path, tmpdir)
 
         username = pick_best_username(info, url, platform)
@@ -1544,11 +1590,10 @@ def fix_numeric_usernames(limit: int = Query(default=20, ge=1, le=100)):
 
 @app.api_route("/api/reels/{reel_id}/stream", methods=["GET", "HEAD"])
 def stream_reel(reel_id: str, request: Request):
-    res = supabase.table("user_reels").select("*").eq("id", reel_id).limit(1).execute()
-    if not res.data:
+    row = get_reel_row_cached(reel_id)
+    if not row:
         raise HTTPException(status_code=404, detail="Reel not found.")
 
-    row = res.data[0]
     tg_file_id = (row.get("tg_file_id") or "").strip()
     if not tg_file_id:
         fallback_url = (row.get("video_url") or row.get("thumbnail_url") or "").strip()
@@ -1558,14 +1603,15 @@ def stream_reel(reel_id: str, request: Request):
 
     range_header = request.headers.get("range")
     req_headers = {"Range": range_header} if range_header else {}
+    tg_session = get_tg_session()
 
     tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
-    upstream = _tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
+    upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
 
     if upstream.status_code in (401, 403, 404):
         upstream.close()
         tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
-        upstream = _tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
+        upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
 
     if upstream.status_code not in (200, 206):
         status = upstream.status_code
@@ -1588,7 +1634,7 @@ def stream_reel(reel_id: str, request: Request):
 
     def iter_bytes():
         try:
-            for chunk in upstream.iter_content(chunk_size=1024 * 128):
+            for chunk in upstream.iter_content(chunk_size=1024 * 64):
                 if chunk:
                     yield chunk
         except requests.RequestException:
@@ -1615,6 +1661,7 @@ def update_reel_category(reel_id: str, payload: UpdateCategoryRequest):
     )
     if not res.data:
         raise HTTPException(status_code=404, detail="Reel not found.")
+    invalidate_reel_cache(reel_id)
     return {"status": "ok", "id": reel_id, "category": new_cat}
 
 
@@ -1623,4 +1670,5 @@ def delete_reel(reel_id: str, user_id: Optional[str] = Query(default=None)):
     res = supabase.table("user_reels").delete().eq("id", reel_id).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Reel not found.")
+    invalidate_reel_cache(reel_id)
     return {"status": "ok", "deleted_id": reel_id}
