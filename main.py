@@ -61,8 +61,8 @@ ALLOWED_ORIGINS = (
 
 TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024   # Telegram multipart upload cap (50 MB)
 TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024  # Telegram getFile download cap (20 MB)
-TG_STREAM_SAFE_BYTES = 19_200_000          # Safe under both 20 MB decimal & 20 MiB binary
-TG_TARGET_BYTES = 18_800_000               # Target when a clip must fit under getFile cap
+TG_STREAM_SAFE_BYTES = 19_850_000          # High-quality budget under 20 MB getFile cap
+TG_TARGET_BYTES = 19_500_000               # Target when a clip must fit under getFile cap
 ADULT_CATEGORY = "Adult"
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
@@ -78,7 +78,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.7.0")
+app = FastAPI(title="Reelgram Backend API", version="2.9.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -216,6 +216,38 @@ def resolve_telegram_channel_id(category: str, platform: str = "", source_url: s
     if is_adult and TELEGRAM_ADULT_CHANNEL_ID:
         return TELEGRAM_ADULT_CHANNEL_ID
     return TELEGRAM_CHANNEL_ID
+
+
+def build_tg_channel_link(channel_id: str, message_id: Optional[int] = None) -> str:
+    ch = (channel_id or "").strip()
+    if ch.startswith("-100"):
+        internal_id = ch[4:]
+        if message_id:
+            return f"https://t.me/c/{internal_id}/{message_id}"
+        return f"https://t.me/c/{internal_id}"
+    if ch.startswith("@"):
+        return f"https://t.me/{ch.lstrip('@')}"
+    return ""
+
+
+def attach_telegram_links(reel_row: Dict[str, Any], channel_id: str, message_id: Optional[int] = None) -> Dict[str, Any]:
+    out = dict(reel_row)
+    reel_id = out.get("id")
+    if reel_id is not None:
+        out["telegram_stream_url"] = f"/api/reels/{reel_id}/stream"
+    tg_file_id = (out.get("tg_file_id") or "").strip()
+    if tg_file_id and TELEGRAM_BOT_TOKEN:
+        try:
+            file_url, _ = get_telegram_file_url(tg_file_id, force_refresh=False)
+            out["telegram_file_url"] = file_url
+        except Exception:
+            out["telegram_file_url"] = ""
+    else:
+        out["telegram_file_url"] = ""
+    tg_link = build_tg_channel_link(channel_id, message_id=message_id)
+    if tg_link:
+        out["tg_message_link"] = tg_link
+    return out
 
 
 def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
@@ -489,6 +521,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
 
+    # Path 1: Zero quality loss — lossless remux with +faststart
     if file_size <= TG_STREAM_SAFE_BYTES and codec_ok:
         remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
         cmd = [
@@ -514,11 +547,12 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             pass
         return video_path
 
+    # Path 2: Under 19.85 MB — high-quality CRF 18 transcode at original resolution
     if file_size <= TG_STREAM_SAFE_BYTES and not codec_ok:
         audio_args = (
             ["-c:a", "copy"]
             if audio_codec == "aac"
-            else ["-c:a", "aac", "-b:a", "128k"]
+            else ["-c:a", "aac", "-b:a", "192k"]
         )
         crf_path = os.path.join(tmpdir, f"hq_{uuid.uuid4().hex}.mp4")
         cmd = [
@@ -530,9 +564,9 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             "-c:v",
             "libx264",
             "-preset",
-            "ultrafast",
+            "veryfast",
             "-crf",
-            "20",
+            "18",
             "-threads",
             "1",
             "-pix_fmt",
@@ -553,17 +587,14 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         except Exception:
             pass
 
+    # Path 3: File > 19.85 MB — high-bitrate encode within 19.5 MB getFile budget
     if duration > 1.0:
         total_kbps = int((TG_TARGET_BYTES * 8) / duration / 1000)
     else:
-        total_kbps = 2500
+        total_kbps = 4500
 
-    desired_audio_kbps = 128 if total_kbps >= 1000 else 96
-    copy_audio = (
-        audio_codec == "aac"
-        and desired_audio_kbps >= 128
-        and 0 < orig_audio_kbps <= 192
-    )
+    desired_audio_kbps = 192 if total_kbps >= 1800 else 160
+    copy_audio = audio_codec == "aac" and 0 < orig_audio_kbps <= 256
     if copy_audio:
         audio_args = ["-c:a", "copy"]
         reserved_audio_kbps = orig_audio_kbps
@@ -571,15 +602,8 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         audio_args = ["-c:a", "aac", "-b:a", f"{desired_audio_kbps}k"]
         reserved_audio_kbps = desired_audio_kbps
 
-    video_kbps = max(350, min(8000, total_kbps - reserved_audio_kbps))
-
-    if video_kbps >= 2200:
-        max_dim: Optional[int] = 1080
-    elif video_kbps >= 1100:
-        max_dim = 720
-    else:
-        max_dim = 480
-
+    video_kbps = max(600, min(12000, total_kbps - reserved_audio_kbps))
+    max_dim: Optional[int] = 1080 if video_kbps >= 1600 else 720
     vf_args = _build_scale_args(width, height, max_dim)
 
     opt_path = os.path.join(tmpdir, f"opt_{uuid.uuid4().hex}.mp4")
@@ -592,9 +616,9 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        "veryfast",
         "-crf",
-        "20",
+        "18",
         "-maxrate",
         f"{video_kbps}k",
         "-bufsize",
@@ -619,7 +643,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     except Exception:
         pass
 
-    safe_video_kbps = max(300, int(video_kbps * 0.92))
+    safe_video_kbps = max(500, int(video_kbps * 0.92))
     pass_log = os.path.join(tmpdir, f"x264pass_{uuid.uuid4().hex}")
     opt2_path = os.path.join(tmpdir, f"opt2_{uuid.uuid4().hex}.mp4")
     common_v = [
@@ -627,7 +651,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        "veryfast",
         "-b:v",
         f"{safe_video_kbps}k",
         "-maxrate",
@@ -660,7 +684,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
                 mb = round(opt2_size / (1024 * 1024), 1)
                 raise HTTPException(
                     status_code=413,
-                    detail=f"Compress karne ke baad bhi video {mb} MB hai (Telegram stream limit 20 MB).",
+                    detail=f"High-quality compression ke baad bhi video {mb} MB hai (Telegram stream limit 20 MB).",
                 )
     except HTTPException:
         raise
@@ -729,7 +753,7 @@ def upload_file_to_telegram(
     caption: str = "",
     is_image: bool = False,
     channel_id: Optional[str] = None,
-) -> str:
+) -> Tuple[str, Optional[int]]:
     target_channel = (channel_id or TELEGRAM_CHANNEL_ID or "").strip()
     if not TELEGRAM_BOT_TOKEN or not target_channel:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or target Telegram channel ID.")
@@ -781,16 +805,18 @@ def upload_file_to_telegram(
                 )
             doc_json = doc_resp.json() if doc_resp.content else {}
             if doc_resp.ok and doc_json.get("ok"):
-                return doc_json["result"]["document"]["file_id"]
+                res_doc = doc_json["result"]
+                return res_doc["document"]["file_id"], res_doc.get("message_id")
         desc = tg_json.get("description") or f"Telegram upload failed ({resp.status_code})"
         raise RuntimeError(desc)
 
     result = tg_json["result"]
+    msg_id = result.get("message_id")
     if is_image:
-        return result["document"]["file_id"]
+        return result["document"]["file_id"], msg_id
     if "video" in result:
-        return result["video"]["file_id"]
-    return result["document"]["file_id"]
+        return result["video"]["file_id"], msg_id
+    return result["document"]["file_id"], msg_id
 
 
 def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple[str, str]:
@@ -1112,10 +1138,9 @@ def _run_ytdlp_single(
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
         "format": (
-            "best[ext=mp4][vcodec^=avc1][filesize<=19M]/"
-            "best[ext=mp4][vcodec^=avc1][filesize_approx<=19M]/"
-            "best[ext=mp4][vcodec^=avc1][height<=1080]/"
             "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
+            "best[ext=mp4][vcodec^=avc1][height<=1080]/"
+            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
             "best[ext=mp4][height<=1080]/"
             "best[ext=mp4]/best"
         ),
@@ -1289,7 +1314,7 @@ def process_photo_post_via_gallery_dl(
     for idx, img_path in enumerate(image_files, start=1):
         slide_title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
         tg_caption = f"{username} | {category} | {slide_title}"
-        tg_file_id = upload_file_to_telegram(
+        tg_file_id, msg_id = upload_file_to_telegram(
             img_path, caption=tg_caption, is_image=True, channel_id=target_channel
         )
 
@@ -1310,7 +1335,8 @@ def process_photo_post_via_gallery_dl(
             "video_url": public_img_url,
             "media_type": "image",
         }
-        saved_items.append(safe_insert_user_reel(row))
+        inserted = safe_insert_user_reel(row)
+        saved_items.append(attach_telegram_links(inserted, target_channel, message_id=msg_id))
 
     return {
         "status": "ok",
@@ -1341,7 +1367,7 @@ def _finalize_uploaded_file(
     target_channel = resolve_telegram_channel_id(safe_category)
 
     try:
-        tg_file_id = upload_file_to_telegram(
+        tg_file_id, msg_id = upload_file_to_telegram(
             local_path, caption=tg_caption, is_image=is_image, channel_id=target_channel
         )
     except HTTPException:
@@ -1378,7 +1404,7 @@ def _finalize_uploaded_file(
         "video_url": video_url,
         "media_type": "image" if is_image else "video",
     }
-    saved = safe_insert_user_reel(row)
+    saved = attach_telegram_links(safe_insert_user_reel(row), target_channel, message_id=msg_id)
     return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
 
 
@@ -1389,7 +1415,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.7.0",
+        "version": "2.9.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
@@ -1474,7 +1500,7 @@ def process_reel(payload: ProcessReelRequest):
 
             tg_caption = f"{username} | {category} | {final_title}"
             try:
-                tg_file_id = upload_file_to_telegram(
+                tg_file_id, msg_id = upload_file_to_telegram(
                     video_path, caption=tg_caption, is_image=False, channel_id=target_channel
                 )
             except HTTPException:
@@ -1511,7 +1537,7 @@ def process_reel(payload: ProcessReelRequest):
                 "video_url": "",
                 "media_type": "video",
             }
-            saved = safe_insert_user_reel(row)
+            saved = attach_telegram_links(safe_insert_user_reel(row), target_channel, message_id=msg_id)
             return {"status": "ok", "media_type": "video", "reel": saved}
     except HTTPException:
         raise
@@ -1642,6 +1668,30 @@ def fix_numeric_usernames(limit: int = Query(default=20, ge=1, le=100)):
         "updated_count": len(updated),
         "updated": updated,
         "failed": failed,
+    }
+
+
+@app.get("/api/reels/{reel_id}/telegram-link")
+def get_reel_telegram_link(reel_id: str):
+    row = get_reel_row_cached(reel_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Reel not found.")
+    tg_file_id = (row.get("tg_file_id") or "").strip()
+    if not tg_file_id:
+        raise HTTPException(status_code=404, detail="Telegram file_id missing.")
+    file_url, file_path = get_telegram_file_url(tg_file_id, force_refresh=True)
+    target_channel = resolve_telegram_channel_id(
+        str(row.get("category") or ""),
+        source_url=str(row.get("source_url") or ""),
+    )
+    return {
+        "status": "ok",
+        "id": reel_id,
+        "tg_file_id": tg_file_id,
+        "telegram_file_url": file_url,
+        "telegram_file_path": file_path,
+        "telegram_stream_url": f"/api/reels/{reel_id}/stream",
+        "tg_channel_link": build_tg_channel_link(target_channel),
     }
 
 
