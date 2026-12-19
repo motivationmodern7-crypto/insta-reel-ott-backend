@@ -73,7 +73,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.6.0")
+app = FastAPI(title="Reelgram Backend API", version="2.6.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -450,7 +450,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     """
     Preserves original video quality while ensuring instant playback (+faststart)
     on both Android & iPhone and staying within Telegram's 20 MB getFile cap.
-    Uses `-preset superfast` and `-threads 1` to stay fast & RAM-safe on Render free tier.
+    Uses `-preset ultrafast` and `-threads 1` for fast, RAM-safe encodes on Render free tier.
     """
     file_size = os.path.getsize(video_path)
     if not shutil.which("ffmpeg"):
@@ -473,7 +473,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
 
-    # Path 1: Zero quality loss — lossless remux with +faststart
+    # Path 1: Zero quality loss — lossless remux with +faststart (takes ~1 sec)
     if file_size <= TG_STREAM_SAFE_BYTES and codec_ok:
         remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
         cmd = [
@@ -516,7 +516,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             "-c:v",
             "libx264",
             "-preset",
-            "superfast",
+            "ultrafast",
             "-crf",
             "20",
             "-threads",
@@ -580,7 +580,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "superfast",
+        "ultrafast",
         "-crf",
         "20",
         "-maxrate",
@@ -616,7 +616,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "superfast",
+        "ultrafast",
         "-b:v",
         f"{safe_video_kbps}k",
         "-maxrate",
@@ -1102,10 +1102,11 @@ def _run_ytdlp_single(
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
         "format": (
+            "best[ext=mp4][vcodec^=avc1][filesize<=19M]/"
+            "best[ext=mp4][vcodec^=avc1][filesize_approx<=19M]/"
             "best[ext=mp4][vcodec^=avc1][height<=1080]/"
             "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
             "best[ext=mp4][height<=1080]/"
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
             "best[ext=mp4]/best"
         ),
         "merge_output_format": "mp4",
@@ -1372,7 +1373,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.6.0",
+        "version": "2.6.1",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
     }
