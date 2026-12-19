@@ -65,8 +65,6 @@ ALLOWED_ORIGINS = (
 
 TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024   # Telegram multipart upload cap (50 MB)
 TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024  # Telegram getFile download cap (20 MB)
-TG_STREAM_SAFE_BYTES = 19_850_000          # High-quality budget under 20 MB getFile cap
-TG_TARGET_BYTES = 19_500_000               # Target when a clip must fit under getFile cap
 ADULT_CATEGORY = "Adult"
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
@@ -82,7 +80,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.11.0")
+app = FastAPI(title="Reelgram Backend API", version="2.12.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -528,27 +526,20 @@ def probe_video_info(video_path: str) -> Dict[str, Any]:
     return info
 
 
-def _build_scale_args(width: int, height: int, max_dim: Optional[int]) -> List[str]:
-    if max_dim is None or width <= 0 or height <= 0:
+def _build_scale_args(width: int, height: int) -> List[str]:
+    if width <= 0 or height <= 0:
         return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
-    even_max = max(2, (max_dim // 2) * 2)
-    if width > height:
-        if height > even_max:
-            return ["-vf", f"scale=-2:{even_max}"]
-    else:
-        if width > even_max:
-            return ["-vf", f"scale={even_max}:-2"]
     return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
 
 
 def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     file_size = os.path.getsize(video_path)
     if not shutil.which("ffmpeg"):
-        if file_size > TG_GETFILE_LIMIT_BYTES:
+        if file_size > TG_UPLOAD_LIMIT_BYTES:
             mb = round(file_size / (1024 * 1024), 1)
             raise HTTPException(
                 status_code=413,
-                detail=f"Video ({mb} MB) Telegram streaming limit (20 MB) se badi hai aur ffmpeg missing hai.",
+                detail=f"Video ({mb} MB) Telegram upload limit (50 MB) se badi hai aur ffmpeg missing hai.",
             )
         return video_path
 
@@ -557,13 +548,12 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     pix_fmt = meta["pix_fmt"]
     width = meta["width"]
     height = meta["height"]
-    duration = meta["duration"]
     audio_codec = meta["audio_codec"]
-    orig_audio_kbps = meta["audio_kbps"]
 
     codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
 
-    if file_size <= TG_STREAM_SAFE_BYTES and codec_ok:
+    # Path 1: Lossless remux with +faststart (no size-cap throttling)
+    if codec_ok:
         remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
         cmd = [
             "ffmpeg",
@@ -577,91 +567,32 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             remux_path,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=60)
-            if (
-                proc.returncode == 0
-                and os.path.exists(remux_path)
-                and 0 < os.path.getsize(remux_path) <= TG_STREAM_SAFE_BYTES
-            ):
+            proc = subprocess.run(cmd, capture_output=True, timeout=90)
+            if proc.returncode == 0 and os.path.exists(remux_path) and os.path.getsize(remux_path) > 0:
                 return remux_path
         except Exception:
             pass
         return video_path
 
-    if file_size <= TG_STREAM_SAFE_BYTES and not codec_ok:
-        audio_args = (
-            ["-c:a", "copy"]
-            if audio_codec == "aac"
-            else ["-c:a", "aac", "-b:a", "192k"]
-        )
-        crf_path = os.path.join(tmpdir, f"hq_{uuid.uuid4().hex}.mp4")
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            video_path,
-            *_build_scale_args(width, height, None),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-threads",
-            "1",
-            "-pix_fmt",
-            "yuv420p",
-            *audio_args,
-            "-movflags",
-            "+faststart",
-            crf_path,
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=180)
-            if (
-                proc.returncode == 0
-                and os.path.exists(crf_path)
-                and 0 < os.path.getsize(crf_path) <= TG_STREAM_SAFE_BYTES
-            ):
-                return crf_path
-        except Exception:
-            pass
-
-    if duration > 1.0:
-        total_kbps = int((TG_TARGET_BYTES * 8) / duration / 1000)
-    else:
-        total_kbps = 4500
-
-    desired_audio_kbps = 192 if total_kbps >= 1800 else 160
-    copy_audio = audio_codec == "aac" and 0 < orig_audio_kbps <= 256
-    if copy_audio:
-        audio_args = ["-c:a", "copy"]
-        reserved_audio_kbps = orig_audio_kbps
-    else:
-        audio_args = ["-c:a", "aac", "-b:a", f"{desired_audio_kbps}k"]
-        reserved_audio_kbps = desired_audio_kbps
-
-    video_kbps = max(600, min(12000, total_kbps - reserved_audio_kbps))
-    max_dim: Optional[int] = 1080 if video_kbps >= 1600 else 720
-    vf_args = _build_scale_args(width, height, max_dim)
-
-    opt_path = os.path.join(tmpdir, f"opt_{uuid.uuid4().hex}.mp4")
-    cmd_crf = [
+    # Path 2: High-quality CRF 18 transcode at original resolution (no bitrate/buffer cap)
+    audio_args = (
+        ["-c:a", "copy"]
+        if audio_codec == "aac"
+        else ["-c:a", "aac", "-b:a", "256k"]
+    )
+    crf_path = os.path.join(tmpdir, f"hq_{uuid.uuid4().hex}.mp4")
+    cmd = [
         "ffmpeg",
         "-y",
         "-i",
         video_path,
-        *vf_args,
+        *_build_scale_args(width, height),
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
         "18",
-        "-maxrate",
-        f"{video_kbps}k",
-        "-bufsize",
-        f"{video_kbps * 2}k",
         "-threads",
         "1",
         "-pix_fmt",
@@ -669,73 +600,15 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         *audio_args,
         "-movflags",
         "+faststart",
-        opt_path,
+        crf_path,
     ]
     try:
-        proc = subprocess.run(cmd_crf, capture_output=True, timeout=180)
-        if (
-            proc.returncode == 0
-            and os.path.exists(opt_path)
-            and 0 < os.path.getsize(opt_path) <= TG_STREAM_SAFE_BYTES
-        ):
-            return opt_path
+        proc = subprocess.run(cmd, capture_output=True, timeout=240)
+        if proc.returncode == 0 and os.path.exists(crf_path) and os.path.getsize(crf_path) > 0:
+            return crf_path
     except Exception:
         pass
 
-    safe_video_kbps = max(500, int(video_kbps * 0.92))
-    pass_log = os.path.join(tmpdir, f"x264pass_{uuid.uuid4().hex}")
-    opt2_path = os.path.join(tmpdir, f"opt2_{uuid.uuid4().hex}.mp4")
-    common_v = [
-        *vf_args,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-b:v",
-        f"{safe_video_kbps}k",
-        "-maxrate",
-        f"{int(safe_video_kbps * 1.15)}k",
-        "-bufsize",
-        f"{safe_video_kbps * 2}k",
-        "-threads",
-        "1",
-        "-pix_fmt",
-        "yuv420p",
-        "-passlogfile",
-        pass_log,
-    ]
-    try:
-        p1 = subprocess.run(
-            ["ffmpeg", "-y", "-i", video_path, *common_v, "-pass", "1", "-an", "-f", "null", os.devnull],
-            capture_output=True,
-            timeout=150,
-        )
-        if p1.returncode == 0:
-            p2 = subprocess.run(
-                ["ffmpeg", "-y", "-i", video_path, *common_v, "-pass", "2", *audio_args, "-movflags", "+faststart", opt2_path],
-                capture_output=True,
-                timeout=180,
-            )
-            if p2.returncode == 0 and os.path.exists(opt2_path) and os.path.getsize(opt2_path) > 0:
-                opt2_size = os.path.getsize(opt2_path)
-                if opt2_size <= TG_GETFILE_LIMIT_BYTES:
-                    return opt2_path
-                mb = round(opt2_size / (1024 * 1024), 1)
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"High-quality compression ke baad bhi video {mb} MB hai (Telegram stream limit 20 MB).",
-                )
-    except HTTPException:
-        raise
-    except Exception:
-        pass
-
-    if file_size > TG_GETFILE_LIMIT_BYTES:
-        mb = round(file_size / (1024 * 1024), 1)
-        raise HTTPException(
-            status_code=413,
-            detail=f"Video ({mb} MB) Telegram 20 MB streaming limit se badi hai — chhoti clip try karein.",
-        )
     return video_path
 
 
@@ -1463,7 +1336,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.11.0",
+        "version": "2.12.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
