@@ -21,6 +21,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from requests.adapters import HTTPAdapter
 from supabase import Client, create_client
 
 # ==================== CONFIG & ENV VARS ====================
@@ -51,7 +52,11 @@ ALLOWED_ORIGINS = (
     else [o.strip() for o in ALLOWED_ORIGINS_ENV.split(",") if o.strip()]
 )
 
-TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
+TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024        # Telegram multipart upload cap (50 MB)
+TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024       # Telegram getFile download cap (20 MB)
+TG_STREAM_SAFE_BYTES = int(19.0 * 1024 * 1024)  # Safe target with container overhead
+ADULT_CATEGORY = "Adult"
+
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 BROWSER_UA = (
@@ -65,7 +70,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.2.0")
+app = FastAPI(title="Reelgram Backend API", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -75,6 +80,12 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
+
+# Pooled keep-alive session for fast Telegram Range streaming & getFile calls
+_tg_session = requests.Session()
+_tg_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=1)
+_tg_session.mount("https://", _tg_adapter)
+_tg_session.mount("http://", _tg_adapter)
 
 _tg_file_cache: Dict[str, Tuple[str, float]] = {}
 TG_FILE_CACHE_TTL = 1800
@@ -98,6 +109,8 @@ def clean_category(raw: Optional[str]) -> str:
     txt = re.sub(r"\s+", " ", (raw or "").strip())
     if not txt:
         return "General"
+    if re.match(r"^(adult|18\+|nsfw)\b", txt, re.I):
+        return ADULT_CATEGORY
     return txt[0].upper() + txt[1:]
 
 
@@ -325,6 +338,169 @@ def safe_insert_user_reel(row: Dict[str, Any]) -> Dict[str, Any]:
     raise RuntimeError("Supabase insert returned no data.")
 
 
+# ==================== VIDEO FASTSTART & 20MB STREAM OPTIMIZER ====================
+def probe_video_info(video_path: str) -> Dict[str, Any]:
+    info = {"codec": "", "pix_fmt": "", "width": 0, "height": 0, "duration": 0.0}
+    if not shutil.which("ffprobe"):
+        return info
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,pix_fmt,width,height:format=duration",
+        "-of",
+        "json",
+        video_path,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout:
+            return info
+        data = json.loads(proc.stdout)
+        streams = data.get("streams") or []
+        if streams:
+            s0 = streams[0]
+            info["codec"] = str(s0.get("codec_name") or "").lower()
+            info["pix_fmt"] = str(s0.get("pix_fmt") or "").lower()
+            info["width"] = int(s0.get("width") or 0)
+            info["height"] = int(s0.get("height") or 0)
+        fmt = data.get("format") or {}
+        if fmt.get("duration") is not None:
+            info["duration"] = float(fmt.get("duration") or 0.0)
+    except Exception:
+        pass
+    return info
+
+
+def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
+    """
+    Ensures uploaded videos start playing immediately (-movflags +faststart),
+    use browser-safe H.264/yuv420p, and stay under Telegram's 20 MB getFile cap.
+    """
+    file_size = os.path.getsize(video_path)
+    if not shutil.which("ffmpeg"):
+        if file_size > TG_GETFILE_LIMIT_BYTES:
+            mb = round(file_size / (1024 * 1024), 1)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Video ({mb} MB) Telegram streaming limit (20 MB) se badi hai aur ffmpeg missing hai.",
+            )
+        return video_path
+
+    meta = probe_video_info(video_path)
+    codec = meta["codec"]
+    pix_fmt = meta["pix_fmt"]
+    width = meta["width"]
+    height = meta["height"]
+    duration = meta["duration"]
+
+    codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
+
+    # Fast path: lossless container remux with faststart when already H.264 & <= 19 MB
+    if file_size <= TG_STREAM_SAFE_BYTES and codec_ok:
+        remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            video_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            remux_path,
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=60)
+            if (
+                proc.returncode == 0
+                and os.path.exists(remux_path)
+                and 0 < os.path.getsize(remux_path) <= TG_STREAM_SAFE_BYTES
+            ):
+                return remux_path
+        except Exception:
+            pass
+        return video_path
+
+    # Transcode path: file > 19 MB OR non-H.264 / unsupported pixel format
+    target_bytes = 17.5 * 1024 * 1024
+    if duration > 1.0:
+        total_kbps = int((target_bytes * 8) / duration / 1000)
+    else:
+        total_kbps = 950
+
+    audio_kbps = 96 if total_kbps >= 400 else 64
+    video_kbps = max(180, min(1400, total_kbps - audio_kbps))
+    max_dim = 720 if video_kbps >= 650 else 480
+
+    vf_args: List[str] = []
+    if width > 0 and height > 0:
+        if width > height:
+            target_h = max(2, (min(height, max_dim) // 2) * 2)
+            vf_args = ["-vf", f"scale=-2:{target_h}"]
+        else:
+            target_w = max(2, (min(width, max_dim) // 2) * 2)
+            vf_args = ["-vf", f"scale={target_w}:-2"]
+    else:
+        vf_args = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+
+    opt_path = os.path.join(tmpdir, f"opt_{uuid.uuid4().hex}.mp4")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        video_path,
+        *vf_args,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-threads",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+        "-b:v",
+        f"{video_kbps}k",
+        "-maxrate",
+        f"{int(video_kbps * 1.25)}k",
+        "-bufsize",
+        f"{int(video_kbps * 2)}k",
+        "-c:a",
+        "aac",
+        "-b:a",
+        f"{audio_kbps}k",
+        "-movflags",
+        "+faststart",
+        opt_path,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=180)
+        if proc.returncode == 0 and os.path.exists(opt_path) and os.path.getsize(opt_path) > 0:
+            opt_size = os.path.getsize(opt_path)
+            if opt_size <= TG_GETFILE_LIMIT_BYTES:
+                return opt_path
+            mb = round(opt_size / (1024 * 1024), 1)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Compress karne ke baad bhi video {mb} MB hai (Telegram stream limit 20 MB).",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    if file_size > TG_GETFILE_LIMIT_BYTES:
+        mb = round(file_size / (1024 * 1024), 1)
+        raise HTTPException(
+            status_code=413,
+            detail=f"Video ({mb} MB) Telegram 20 MB streaming limit se badi hai — chhoti clip try karein.",
+        )
+    return video_path
+
+
 # ==================== THUMBNAIL & TELEGRAM HELPERS ====================
 def extract_video_thumbnail_ffmpeg(video_path: str, out_jpg_path: str) -> bool:
     if not shutil.which("ffmpeg"):
@@ -408,7 +584,7 @@ def upload_file_to_telegram(
         }
 
     with open(file_path, "rb") as f:
-        resp = requests.post(
+        resp = _tg_session.post(
             endpoint,
             data=data_payload,
             files={field_name: (os.path.basename(file_path), f, mime_type)},
@@ -419,7 +595,7 @@ def upload_file_to_telegram(
     if not resp.ok or not tg_json.get("ok"):
         if not is_image:
             with open(file_path, "rb") as f_doc:
-                doc_resp = requests.post(
+                doc_resp = _tg_session.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
                     data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption},
                     files={"document": (os.path.basename(file_path), f_doc, mime_type)},
@@ -446,7 +622,7 @@ def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple
         file_url, _ = cached
         return file_url, urlparse(file_url).path
 
-    resp = requests.get(
+    resp = _tg_session.get(
         f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
         params={"file_id": tg_file_id},
         timeout=20,
@@ -457,7 +633,7 @@ def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple
         if "too big" in desc.lower():
             raise HTTPException(
                 status_code=413,
-                detail="File 20 MB se badi hai — standard Telegram Bot API getFile limit exceed ho gayi.",
+                detail="File 20 MB se badi hai — standard Telegram Bot API getFile limit exceed ho gayi. Is reel ko delete karke dubara add karein.",
             )
         raise HTTPException(status_code=502, detail=f"Telegram getFile error: {desc}")
 
@@ -578,11 +754,11 @@ def _collect_media_candidates(
         elif fmt == "hls" or ".m3u8" in vurl.lower():
             hls_list.append((vurl, "hls", q))
 
-    # Prefer <= 1080p highest quality first (Telegram limits: 50 MB upload / 20 MB getFile)
+    # Prefer <= 720p first for faster streaming & staying under Telegram's 20 MB getFile cap
     def sort_key(item: Tuple[str, str, int]) -> Tuple[int, int]:
         q = item[2]
-        under_cap = 1 if (0 < q <= 1080 or q == 0) else 0
-        return (under_cap, q if q <= 1080 else -q)
+        under_720 = 1 if (0 < q <= 720 or q == 0) else 0
+        return (under_720, q if q <= 720 else -q)
 
     mp4_list.sort(key=sort_key, reverse=True)
     hls_list.sort(key=sort_key, reverse=True)
@@ -728,7 +904,7 @@ def download_pornhub_direct_fallback(
                             "thumbnail": meta_thumb,
                             "uploader": meta_uploader,
                         }
-                    last_err = "Downloaded MP4 exceeded 50 MB limit"
+                    last_err = "Downloaded MP4 exceeded 50 MB cap"
             except Exception as exc:
                 last_err = str(exc)
         else:
@@ -739,7 +915,7 @@ def download_pornhub_direct_fallback(
                         "thumbnail": meta_thumb,
                         "uploader": meta_uploader,
                     }
-                last_err = "HLS remuxed MP4 exceeded 50 MB limit"
+                last_err = "HLS remuxed MP4 exceeded 50 MB cap"
 
     raise RuntimeError(f"Pornhub direct fallback failed ({last_err or 'all streams failed'})")
 
@@ -753,7 +929,14 @@ def _run_ytdlp_single(
 ) -> Tuple[str, Dict[str, Any]]:
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
-        "format": "best[ext=mp4][vcodec^=avc1]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "format": (
+            "best[ext=mp4][vcodec^=avc1][height<=720]/"
+            "bestvideo[ext=mp4][vcodec^=avc1][height<=720]+bestaudio[ext=m4a]/"
+            "best[ext=mp4][height<=720]/"
+            "best[ext=mp4][vcodec^=avc1]/"
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+            "best[ext=mp4]/best"
+        ),
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -827,7 +1010,6 @@ def download_video_with_ytdlp(
                 except Exception as exc:
                     last_exc = exc
 
-            # Direct HTML mediaDefinitions fallback when yt-dlp fails on Shorties
             try:
                 return download_pornhub_direct_fallback(ph_key, url, output_dir, cookies_path=cookies_path)
             except Exception as fb_exc:
@@ -958,7 +1140,13 @@ def process_photo_post_via_gallery_dl(
 @app.get("/")
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "reelgram-backend", "version": "2.2.0"}
+    return {
+        "status": "ok",
+        "service": "reelgram-backend",
+        "version": "2.3.0",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
+    }
 
 
 @app.post("/api/reels/process")
@@ -968,8 +1156,9 @@ def process_reel(payload: ProcessReelRequest):
         raise HTTPException(status_code=400, detail="Valid http/https URL bhejein.")
 
     user_id = (payload.user_id or "default-user").strip() or "default-user"
-    category = clean_category(payload.category)
     platform = detect_platform(url)
+    # Pornhub links always route to Adult (18+) Vault
+    category = ADULT_CATEGORY if platform == "pornhub" else clean_category(payload.category)
 
     dup = find_existing_duplicate(url, user_id)
     if dup:
@@ -1027,6 +1216,9 @@ def process_reel(payload: ProcessReelRequest):
                         detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
                     )
             raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
+
+        # Faststart remux / <= 19 MB H.264 compression for instant streaming
+        video_path = optimize_video_for_fast_stream(video_path, tmpdir)
 
         username = pick_best_username(info, url, platform)
         raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
@@ -1110,6 +1302,9 @@ async def upload_reel_file(
 
         if total_bytes == 0:
             raise HTTPException(status_code=400, detail="Empty file received.")
+
+        if not is_image:
+            local_path = optimize_video_for_fast_stream(local_path, tmpdir)
 
         fallback_title = Path(file.filename or ("Photo" if is_image else "Video")).stem
         final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
@@ -1243,12 +1438,12 @@ def stream_reel(reel_id: str, request: Request):
     req_headers = {"Range": range_header} if range_header else {}
 
     tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
-    upstream = requests.get(tg_url, headers=req_headers, stream=True, timeout=60)
+    upstream = _tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
 
     if upstream.status_code in (401, 403, 404):
         upstream.close()
         tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
-        upstream = requests.get(tg_url, headers=req_headers, stream=True, timeout=60)
+        upstream = _tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
 
     if upstream.status_code not in (200, 206):
         status = upstream.status_code
@@ -1259,6 +1454,7 @@ def stream_reel(reel_id: str, request: Request):
     resp_headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=86400",
+        "X-Accel-Buffering": "no",
     }
     for h in ("Content-Range", "Content-Length"):
         if h in upstream.headers:
@@ -1270,9 +1466,11 @@ def stream_reel(reel_id: str, request: Request):
 
     def iter_bytes():
         try:
-            for chunk in upstream.iter_content(chunk_size=1024 * 256):
+            for chunk in upstream.iter_content(chunk_size=1024 * 128):
                 if chunk:
                     yield chunk
+        except requests.RequestException:
+            pass
         finally:
             upstream.close()
 
