@@ -39,6 +39,11 @@ TELEGRAM_CHANNEL_ID = (
     or os.getenv("TELEGRAM_CHAT_ID")
     or ""
 ).strip()
+TELEGRAM_ADULT_CHANNEL_ID = (
+    os.getenv("TELEGRAM_ADULT_CHANNEL_ID")
+    or os.getenv("TG_ADULT_CHANNEL_ID")
+    or ""
+).strip()
 THUMBNAIL_BUCKET = (os.getenv("THUMBNAIL_BUCKET") or "thumbnails").strip()
 
 IG_COOKIES_B64 = (os.getenv("IG_COOKIES_B64") or "").strip()
@@ -73,7 +78,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.6.1")
+app = FastAPI(title="Reelgram Backend API", version="2.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -117,7 +122,7 @@ def get_reel_row_cached(reel_id: str) -> Optional[Dict[str, Any]]:
 
     res = (
         supabase.table("user_reels")
-        .select("id, tg_file_id, video_url, thumbnail_url, media_type")
+        .select("id, tg_file_id, video_url, thumbnail_url, media_type, category, source_url")
         .eq("id", reel_id)
         .limit(1)
         .execute()
@@ -152,11 +157,16 @@ class UpdateCategoryRequest(BaseModel):
 
 
 # ==================== URL, USERNAME & TEXT HELPERS ====================
+def is_adult_category(raw: Optional[str]) -> bool:
+    txt = (raw or "").strip().lower()
+    return bool(re.match(r"^(adult|18\+|nsfw)\b", txt, re.I))
+
+
 def clean_category(raw: Optional[str]) -> str:
     txt = re.sub(r"\s+", " ", (raw or "").strip())
     if not txt:
         return "General"
-    if re.match(r"^(adult|18\+|nsfw)\b", txt, re.I):
+    if is_adult_category(txt):
         return ADULT_CATEGORY
     return txt[0].upper() + txt[1:]
 
@@ -195,6 +205,17 @@ def detect_platform(url: str) -> str:
     if "pornhub." in host or "pornhubpremium." in host:
         return "pornhub"
     return "other"
+
+
+def resolve_telegram_channel_id(category: str, platform: str = "", source_url: str = "") -> str:
+    is_adult = (
+        is_adult_category(category)
+        or platform == "pornhub"
+        or detect_platform(source_url) == "pornhub"
+    )
+    if is_adult and TELEGRAM_ADULT_CHANNEL_ID:
+        return TELEGRAM_ADULT_CHANNEL_ID
+    return TELEGRAM_CHANNEL_ID
 
 
 def pick_best_username(info: Dict[str, Any], url: str, platform: str) -> str:
@@ -447,11 +468,6 @@ def _build_scale_args(width: int, height: int, max_dim: Optional[int]) -> List[s
 
 
 def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
-    """
-    Preserves original video quality while ensuring instant playback (+faststart)
-    on both Android & iPhone and staying within Telegram's 20 MB getFile cap.
-    Uses `-preset ultrafast` and `-threads 1` for fast, RAM-safe encodes on Render free tier.
-    """
     file_size = os.path.getsize(video_path)
     if not shutil.which("ffmpeg"):
         if file_size > TG_GETFILE_LIMIT_BYTES:
@@ -473,7 +489,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
 
-    # Path 1: Zero quality loss — lossless remux with +faststart (takes ~1 sec)
     if file_size <= TG_STREAM_SAFE_BYTES and codec_ok:
         remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
         cmd = [
@@ -499,7 +514,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             pass
         return video_path
 
-    # Path 2: Under 19.2 MB, only transcode incompatible codec at original resolution (CRF 20)
     if file_size <= TG_STREAM_SAFE_BYTES and not codec_ok:
         audio_args = (
             ["-c:a", "copy"]
@@ -539,7 +553,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         except Exception:
             pass
 
-    # Path 3: File > 19.2 MB — keep max quality within 19.2 MB budget
     if duration > 1.0:
         total_kbps = int((TG_TARGET_BYTES * 8) / duration / 1000)
     else:
@@ -569,7 +582,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     vf_args = _build_scale_args(width, height, max_dim)
 
-    # Attempt A: Single-pass capped CRF 20
     opt_path = os.path.join(tmpdir, f"opt_{uuid.uuid4().hex}.mp4")
     cmd_crf = [
         "ffmpeg",
@@ -607,7 +619,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     except Exception:
         pass
 
-    # Attempt B: Two-pass encode to hit budget cleanly
     safe_video_kbps = max(300, int(video_kbps * 0.92))
     pass_log = os.path.join(tmpdir, f"x264pass_{uuid.uuid4().hex}")
     opt2_path = os.path.join(tmpdir, f"opt2_{uuid.uuid4().hex}.mp4")
@@ -717,9 +728,11 @@ def upload_file_to_telegram(
     file_path: str,
     caption: str = "",
     is_image: bool = False,
+    channel_id: Optional[str] = None,
 ) -> str:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHANNEL_ID:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHANNEL_ID env var.")
+    target_channel = (channel_id or TELEGRAM_CHANNEL_ID or "").strip()
+    if not TELEGRAM_BOT_TOKEN or not target_channel:
+        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or target Telegram channel ID.")
 
     file_size = os.path.getsize(file_path)
     if file_size > TG_UPLOAD_LIMIT_BYTES:
@@ -738,12 +751,12 @@ def upload_file_to_telegram(
     if is_image:
         endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
         field_name = "document"
-        data_payload = {"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption}
+        data_payload = {"chat_id": target_channel, "caption": safe_caption}
     else:
         endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendVideo"
         field_name = "video"
         data_payload = {
-            "chat_id": TELEGRAM_CHANNEL_ID,
+            "chat_id": target_channel,
             "caption": safe_caption,
             "supports_streaming": "true",
         }
@@ -762,7 +775,7 @@ def upload_file_to_telegram(
             with open(file_path, "rb") as f_doc:
                 doc_resp = tg_session.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument",
-                    data={"chat_id": TELEGRAM_CHANNEL_ID, "caption": safe_caption},
+                    data={"chat_id": target_channel, "caption": safe_caption},
                     files={"document": (os.path.basename(file_path), f_doc, mime_type)},
                     timeout=180,
                 )
@@ -814,9 +827,6 @@ def get_telegram_file_url(tg_file_id: str, force_refresh: bool = False) -> Tuple
 
 
 def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
-    """
-    Strict media MIME detection so iOS Safari never receives application/octet-stream.
-    """
     guessed = (mimetypes.guess_type(file_path or "")[0] or "").lower()
     if guessed.startswith("video/") or guessed.startswith("image/"):
         return guessed
@@ -1271,6 +1281,7 @@ def process_photo_post_via_gallery_dl(
     raw_desc = (meta.get("description") or meta.get("title") or "").strip()
     first_line = raw_desc.splitlines()[0] if raw_desc else ""
     base_title = clean_caption(custom_title or first_line, username, fallback=f"{platform.title()} Photo")
+    target_channel = resolve_telegram_channel_id(category, platform=platform, source_url=url)
 
     total = len(image_files)
     saved_items: List[Dict[str, Any]] = []
@@ -1278,7 +1289,9 @@ def process_photo_post_via_gallery_dl(
     for idx, img_path in enumerate(image_files, start=1):
         slide_title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
         tg_caption = f"{username} | {category} | {slide_title}"
-        tg_file_id = upload_file_to_telegram(img_path, caption=tg_caption, is_image=True)
+        tg_file_id = upload_file_to_telegram(
+            img_path, caption=tg_caption, is_image=True, channel_id=target_channel
+        )
 
         public_img_url = ""
         try:
@@ -1325,9 +1338,12 @@ def _finalize_uploaded_file(
     fallback_title = Path(filename or ("Photo" if is_image else "Video")).stem
     final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
     tg_caption = f"{username} | {safe_category} | {final_title}"
+    target_channel = resolve_telegram_channel_id(safe_category)
 
     try:
-        tg_file_id = upload_file_to_telegram(local_path, caption=tg_caption, is_image=is_image)
+        tg_file_id = upload_file_to_telegram(
+            local_path, caption=tg_caption, is_image=is_image, channel_id=target_channel
+        )
     except HTTPException:
         raise
     except Exception as tg_err:
@@ -1373,9 +1389,10 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.6.1",
+        "version": "2.7.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
+        "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
     }
 
 
@@ -1388,6 +1405,7 @@ def process_reel(payload: ProcessReelRequest):
     user_id = (payload.user_id or "default-user").strip() or "default-user"
     platform = detect_platform(url)
     category = ADULT_CATEGORY if platform == "pornhub" else clean_category(payload.category)
+    target_channel = resolve_telegram_channel_id(category, platform=platform, source_url=url)
 
     dup = find_existing_duplicate(url, user_id)
     if dup:
@@ -1456,7 +1474,9 @@ def process_reel(payload: ProcessReelRequest):
 
             tg_caption = f"{username} | {category} | {final_title}"
             try:
-                tg_file_id = upload_file_to_telegram(video_path, caption=tg_caption, is_image=False)
+                tg_file_id = upload_file_to_telegram(
+                    video_path, caption=tg_caption, is_image=False, channel_id=target_channel
+                )
             except HTTPException:
                 raise
             except Exception as tg_err:
