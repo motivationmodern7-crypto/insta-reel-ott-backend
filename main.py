@@ -80,7 +80,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.12.0")
+app = FastAPI(title="Reelgram Backend API", version="2.13.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -236,31 +236,12 @@ def build_stream_link(reel_id: Any) -> str:
     return f"{BACKEND_PUBLIC_URL}/api/reels/{reel_id}/stream"
 
 
-def append_link_to_telegram_caption(
-    channel_id: str,
-    message_id: Optional[int],
-    base_caption: str,
-    stream_link: str,
-    tg_msg_link: str = "",
-) -> None:
-    if not TELEGRAM_BOT_TOKEN or not channel_id or not message_id:
-        return
-    parts = [base_caption.strip(), f"Stream: {stream_link}"]
-    if tg_msg_link:
-        parts.append(f"Message: {tg_msg_link}")
-    updated_caption = "\n".join(p for p in parts if p)[:1024]
-    try:
-        get_tg_session().post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageCaption",
-            data={
-                "chat_id": channel_id,
-                "message_id": message_id,
-                "caption": updated_caption,
-            },
-            timeout=20,
-        )
-    except Exception:
-        pass
+def format_telegram_caption(base_caption: str, source_url: str = "") -> str:
+    parts = [(base_caption or "").strip()]
+    src = (source_url or "").strip()
+    if src:
+        parts.append(f"Original: {src}")
+    return "\n".join(p for p in parts if p)[:1024]
 
 
 def attach_telegram_links(reel_row: Dict[str, Any], channel_id: str, message_id: Optional[int] = None) -> Dict[str, Any]:
@@ -552,7 +533,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
 
     codec_ok = codec in ("h264", "") and pix_fmt in ("yuv420p", "")
 
-    # Path 1: Lossless remux with +faststart (no size-cap throttling)
     if codec_ok:
         remux_path = os.path.join(tmpdir, f"fast_{uuid.uuid4().hex}.mp4")
         cmd = [
@@ -574,7 +554,6 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             pass
         return video_path
 
-    # Path 2: High-quality CRF 18 transcode at original resolution (no bitrate/buffer cap)
     audio_args = (
         ["-c:a", "copy"]
         if audio_codec == "aac"
@@ -1225,7 +1204,8 @@ def process_photo_post_via_gallery_dl(
 
     for idx, img_path in enumerate(image_files, start=1):
         slide_title = f"{base_title} ({idx}/{total})" if total > 1 else base_title
-        tg_caption = f"{username} | {category} | {slide_title}"
+        base_caption = f"{username} | {category} | {slide_title}"
+        tg_caption = format_telegram_caption(base_caption, url)
         tg_file_id, msg_id = upload_file_to_telegram(
             img_path, caption=tg_caption, is_image=True, channel_id=target_channel
         )
@@ -1250,8 +1230,6 @@ def process_photo_post_via_gallery_dl(
             "media_type": "image",
         }
         inserted = safe_insert_user_reel(row)
-        stream_link = build_stream_link(inserted.get("id"))
-        append_link_to_telegram_caption(target_channel, msg_id, tg_caption, stream_link, tg_link)
         saved_items.append(attach_telegram_links(inserted, target_channel, message_id=msg_id))
 
     return {
@@ -1279,7 +1257,8 @@ def _finalize_uploaded_file(
 
     fallback_title = Path(filename or ("Photo" if is_image else "Video")).stem
     final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
-    tg_caption = f"{username} | {safe_category} | {final_title}"
+    base_caption = f"{username} | {safe_category} | {final_title}"
+    tg_caption = format_telegram_caption(base_caption, "")
     target_channel = resolve_telegram_channel_id(safe_category)
 
     try:
@@ -1323,8 +1302,6 @@ def _finalize_uploaded_file(
         "media_type": "image" if is_image else "video",
     }
     inserted = safe_insert_user_reel(row)
-    stream_link = build_stream_link(inserted.get("id"))
-    append_link_to_telegram_caption(target_channel, msg_id, tg_caption, stream_link, tg_link)
     saved = attach_telegram_links(inserted, target_channel, message_id=msg_id)
     return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
 
@@ -1336,7 +1313,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.12.0",
+        "version": "2.13.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
@@ -1419,7 +1396,8 @@ def process_reel(payload: ProcessReelRequest):
             raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
             final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
 
-            tg_caption = f"{username} | {category} | {final_title}"
+            base_caption = f"{username} | {category} | {final_title}"
+            tg_caption = format_telegram_caption(base_caption, url)
             try:
                 tg_file_id, msg_id = upload_file_to_telegram(
                     video_path, caption=tg_caption, is_image=False, channel_id=target_channel
@@ -1461,8 +1439,6 @@ def process_reel(payload: ProcessReelRequest):
                 "media_type": "video",
             }
             inserted = safe_insert_user_reel(row)
-            stream_link = build_stream_link(inserted.get("id"))
-            append_link_to_telegram_caption(target_channel, msg_id, tg_caption, stream_link, tg_link)
             saved = attach_telegram_links(inserted, target_channel, message_id=msg_id)
             return {"status": "ok", "media_type": "video", "reel": saved}
     except HTTPException:
@@ -1619,6 +1595,7 @@ def get_reel_telegram_link(reel_id: str):
     return {
         "status": "ok",
         "id": reel_id,
+        "source_url": row.get("source_url") or "",
         "tg_file_id": tg_file_id,
         "telegram_file_url": file_url,
         "telegram_file_path": file_path,
