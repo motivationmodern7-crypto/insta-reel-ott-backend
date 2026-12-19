@@ -23,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
+from starlette.concurrency import run_in_threadpool
 from supabase import Client, create_client
 
 # ==================== CONFIG & ENV VARS ====================
@@ -72,7 +73,7 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.5.0")
+app = FastAPI(title="Reelgram Backend API", version="2.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -449,7 +450,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     """
     Preserves original video quality while ensuring instant playback (+faststart)
     on both Android & iPhone and staying within Telegram's 20 MB getFile cap.
-    Uses `-threads 1` to keep RAM safe on Render free tier.
+    Uses `-preset superfast` and `-threads 1` to stay fast & RAM-safe on Render free tier.
     """
     file_size = os.path.getsize(video_path)
     if not shutil.which("ffmpeg"):
@@ -515,7 +516,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "superfast",
             "-crf",
             "20",
             "-threads",
@@ -579,7 +580,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "superfast",
         "-crf",
         "20",
         "-maxrate",
@@ -615,7 +616,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "superfast",
         "-b:v",
         f"{safe_video_kbps}k",
         "-maxrate",
@@ -1306,6 +1307,64 @@ def process_photo_post_via_gallery_dl(
     }
 
 
+def _finalize_uploaded_file(
+    local_path: str,
+    tmpdir: str,
+    filename: str,
+    content_type: Optional[str],
+    is_image: bool,
+    safe_user_id: str,
+    safe_category: str,
+    username: str,
+    title: Optional[str],
+) -> Dict[str, Any]:
+    if not is_image:
+        local_path = optimize_video_for_fast_stream(local_path, tmpdir)
+
+    fallback_title = Path(filename or ("Photo" if is_image else "Video")).stem
+    final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
+    tg_caption = f"{username} | {safe_category} | {final_title}"
+
+    try:
+        tg_file_id = upload_file_to_telegram(local_path, caption=tg_caption, is_image=is_image)
+    except HTTPException:
+        raise
+    except Exception as tg_err:
+        raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
+
+    thumb_url = ""
+    video_url = ""
+    if is_image:
+        try:
+            thumb_url = upload_to_supabase_storage(
+                local_path, folder="photos", explicit_content_type=content_type
+            )
+            video_url = thumb_url
+        except Exception:
+            thumb_url = ""
+    else:
+        thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+        if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
+            try:
+                thumb_url = upload_to_supabase_storage(thumb_jpg, folder="covers")
+            except Exception:
+                thumb_url = ""
+
+    row = {
+        "user_id": safe_user_id,
+        "source_url": "",
+        "ig_username": username,
+        "ai_title": final_title,
+        "category": safe_category,
+        "tg_file_id": tg_file_id,
+        "thumbnail_url": thumb_url,
+        "video_url": video_url,
+        "media_type": "image" if is_image else "video",
+    }
+    saved = safe_insert_user_reel(row)
+    return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
+
+
 # ==================== ROUTES ====================
 @app.get("/")
 @app.get("/health")
@@ -1313,7 +1372,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.5.0",
+        "version": "2.6.0",
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
     }
@@ -1336,38 +1395,12 @@ def process_reel(payload: ProcessReelRequest):
             detail={"message": f"Already saved in {dup.get('category') or 'General'}."},
         )
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cookies_path = write_platform_cookies(platform, tmpdir)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cookies_path = write_platform_cookies(platform, tmpdir)
 
-        try:
-            if platform == "tiktok" and re.search(r"/photo/\d+", url, re.I):
-                return process_photo_post_via_gallery_dl(
-                    url=url,
-                    user_id=user_id,
-                    category=category,
-                    custom_title=payload.title,
-                    platform=platform,
-                    cookies_path=cookies_path,
-                    tmpdir=tmpdir,
-                )
-
-            video_path, info = download_video_with_ytdlp(
-                url, tmpdir, platform=platform, cookies_path=cookies_path
-            )
-
-        except HTTPException:
-            raise
-        except Exception as ytdlp_err:
-            err_txt = str(ytdlp_err).lower()
-            should_try_photos = is_photo_fallback_supported(url) and (
-                "no video" in err_txt
-                or "no formats" in err_txt
-                or "unsupported url" in err_txt
-                or "/p/" in url.lower()
-                or "/photo/" in url.lower()
-            )
-            if should_try_photos:
-                try:
+            try:
+                if platform == "tiktok" and re.search(r"/photo/\d+", url, re.I):
                     return process_photo_post_via_gallery_dl(
                         url=url,
                         user_id=user_id,
@@ -1377,61 +1410,92 @@ def process_reel(payload: ProcessReelRequest):
                         cookies_path=cookies_path,
                         tmpdir=tmpdir,
                     )
-                except HTTPException:
-                    raise
-                except Exception as gdl_err:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
-                    )
-            raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
 
-        video_path = optimize_video_for_fast_stream(video_path, tmpdir)
+                video_path, info = download_video_with_ytdlp(
+                    url, tmpdir, platform=platform, cookies_path=cookies_path
+                )
 
-        username = pick_best_username(info, url, platform)
-        raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
-        raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
-        final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
+            except HTTPException:
+                raise
+            except Exception as ytdlp_err:
+                err_txt = str(ytdlp_err).lower()
+                should_try_photos = is_photo_fallback_supported(url) and (
+                    "no video" in err_txt
+                    or "no formats" in err_txt
+                    or "unsupported url" in err_txt
+                    or "/p/" in url.lower()
+                    or "/photo/" in url.lower()
+                )
+                if should_try_photos:
+                    try:
+                        return process_photo_post_via_gallery_dl(
+                            url=url,
+                            user_id=user_id,
+                            category=category,
+                            custom_title=payload.title,
+                            platform=platform,
+                            cookies_path=cookies_path,
+                            tmpdir=tmpdir,
+                        )
+                    except HTTPException:
+                        raise
+                    except Exception as gdl_err:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
+                        )
+                raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
 
-        tg_caption = f"{username} | {category} | {final_title}"
-        try:
-            tg_file_id = upload_file_to_telegram(video_path, caption=tg_caption, is_image=False)
-        except HTTPException:
-            raise
-        except Exception as tg_err:
-            raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
+            video_path = optimize_video_for_fast_stream(video_path, tmpdir)
 
-        thumb_url = ""
-        thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
-        local_thumb: Optional[str] = None
-        thumb_headers = {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"} if platform == "pornhub" else None
+            username = pick_best_username(info, url, platform)
+            raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
+            raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
+            final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
 
-        if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
-            local_thumb = thumb_jpg
-        elif info.get("thumbnail"):
-            local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir, headers=thumb_headers)
-
-        if local_thumb:
+            tg_caption = f"{username} | {category} | {final_title}"
             try:
-                thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
-            except Exception:
-                thumb_url = str(info.get("thumbnail") or "")
-        elif info.get("thumbnail"):
-            thumb_url = str(info["thumbnail"])
+                tg_file_id = upload_file_to_telegram(video_path, caption=tg_caption, is_image=False)
+            except HTTPException:
+                raise
+            except Exception as tg_err:
+                raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
 
-        row = {
-            "user_id": user_id,
-            "source_url": url,
-            "ig_username": username,
-            "ai_title": final_title,
-            "category": category,
-            "tg_file_id": tg_file_id,
-            "thumbnail_url": thumb_url,
-            "video_url": "",
-            "media_type": "video",
-        }
-        saved = safe_insert_user_reel(row)
-        return {"status": "ok", "media_type": "video", "reel": saved}
+            thumb_url = ""
+            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+            local_thumb: Optional[str] = None
+            thumb_headers = {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"} if platform == "pornhub" else None
+
+            if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
+                local_thumb = thumb_jpg
+            elif info.get("thumbnail"):
+                local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir, headers=thumb_headers)
+
+            if local_thumb:
+                try:
+                    thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
+                except Exception:
+                    thumb_url = str(info.get("thumbnail") or "")
+            elif info.get("thumbnail"):
+                thumb_url = str(info["thumbnail"])
+
+            row = {
+                "user_id": user_id,
+                "source_url": url,
+                "ig_username": username,
+                "ai_title": final_title,
+                "category": category,
+                "tg_file_id": tg_file_id,
+                "thumbnail_url": thumb_url,
+                "video_url": "",
+                "media_type": "video",
+            }
+            saved = safe_insert_user_reel(row)
+            return {"status": "ok", "media_type": "video", "reel": saved}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Process failed: {str(exc)[:250]}")
 
 
 @app.post("/api/reels/upload")
@@ -1452,70 +1516,42 @@ async def upload_reel_file(
     if not ext:
         ext = ".jpg" if is_image else ".mp4"
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        local_path = os.path.join(tmpdir, f"upload_{uuid.uuid4().hex}{ext}")
-        total_bytes = 0
-        with open(local_path, "wb") as out:
-            while True:
-                chunk = await file.read(1024 * 512)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > TG_UPLOAD_LIMIT_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="File 50 MB Telegram Bot API limit se badi hai.",
-                    )
-                out.write(chunk)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_path = os.path.join(tmpdir, f"upload_{uuid.uuid4().hex}{ext}")
+            total_bytes = 0
+            with open(local_path, "wb") as out:
+                while True:
+                    chunk = await file.read(1024 * 512)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > TG_UPLOAD_LIMIT_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="File 50 MB Telegram Bot API limit se badi hai.",
+                        )
+                    out.write(chunk)
 
-        if total_bytes == 0:
-            raise HTTPException(status_code=400, detail="Empty file received.")
+            if total_bytes == 0:
+                raise HTTPException(status_code=400, detail="Empty file received.")
 
-        if not is_image:
-            local_path = optimize_video_for_fast_stream(local_path, tmpdir)
-
-        fallback_title = Path(file.filename or ("Photo" if is_image else "Video")).stem
-        final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
-        tg_caption = f"{username} | {safe_category} | {final_title}"
-
-        try:
-            tg_file_id = upload_file_to_telegram(local_path, caption=tg_caption, is_image=is_image)
-        except HTTPException:
-            raise
-        except Exception as tg_err:
-            raise HTTPException(status_code=502, detail=f"Telegram upload error: {tg_err}")
-
-        thumb_url = ""
-        video_url = ""
-        if is_image:
-            try:
-                thumb_url = upload_to_supabase_storage(
-                    local_path, folder="photos", explicit_content_type=file.content_type
-                )
-                video_url = thumb_url
-            except Exception:
-                thumb_url = ""
-        else:
-            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
-            if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
-                try:
-                    thumb_url = upload_to_supabase_storage(thumb_jpg, folder="covers")
-                except Exception:
-                    thumb_url = ""
-
-        row = {
-            "user_id": safe_user_id,
-            "source_url": "",
-            "ig_username": username,
-            "ai_title": final_title,
-            "category": safe_category,
-            "tg_file_id": tg_file_id,
-            "thumbnail_url": thumb_url,
-            "video_url": video_url,
-            "media_type": "image" if is_image else "video",
-        }
-        saved = safe_insert_user_reel(row)
-        return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
+            return await run_in_threadpool(
+                _finalize_uploaded_file,
+                local_path,
+                tmpdir,
+                file.filename or "",
+                file.content_type,
+                is_image,
+                safe_user_id,
+                safe_category,
+                username,
+                title,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Upload failed: {str(exc)[:250]}")
 
 
 @app.post("/api/reels/fix-usernames")
@@ -1634,7 +1670,7 @@ def stream_reel(reel_id: str, request: Request):
 
     def iter_bytes():
         try:
-            for chunk in upstream.iter_content(chunk_size=1024 * 64):
+            for chunk in upstream.iter_content(chunk_size=1024 * 256):
                 if chunk:
                     yield chunk
         except requests.RequestException:
