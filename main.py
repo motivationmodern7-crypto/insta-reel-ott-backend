@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
@@ -27,6 +28,12 @@ from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
 from starlette.concurrency import run_in_threadpool
 from supabase import Client, create_client
+
+try:
+    import cryptg as _cryptg  # noqa: F401
+    CRYPTG_ENABLED = True
+except Exception:
+    CRYPTG_ENABLED = False
 
 try:
     from telethon import TelegramClient
@@ -87,6 +94,17 @@ TG_UPLOAD_LIMIT_BYTES = TG_MTPROTO_LIMIT_BYTES if MTPROTO_ENABLED else TG_BOT_AP
 TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024        # Legacy HTTP Bot API getFile cap (20 MB)
 ADULT_CATEGORY = "Adult"
 
+# Streaming speed & cache tuning
+MTPROTO_BLOCK_SIZE = 512 * 1024                  # 512 KB aligned MTProto block
+MTPROTO_WORKERS = max(1, min(6, int(os.getenv("MTPROTO_WORKERS") or "4")))
+MTPROTO_PREFETCH_BLOCKS = 12                     # 6 MB read-ahead sliding window
+BLOCK_CACHE_MAX_BLOCKS = 64                      # 32 MB shared RAM block cache
+STREAM_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".stream_cache"
+)
+STREAM_CACHE_MAX_BYTES = int(os.getenv("STREAM_CACHE_MAX_MB") or "400") * 1024 * 1024
+STREAM_CACHE_FILE_MAX_BYTES = int(os.getenv("STREAM_CACHE_FILE_MAX_MB") or "120") * 1024 * 1024
+
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 BROWSER_UA = (
@@ -98,6 +116,7 @@ BROWSER_UA = (
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY env var.")
 
+os.makedirs(STREAM_CACHE_DIR, exist_ok=True)
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 # ==================== MTPROTO (TELETHON) RUNTIME ====================
@@ -110,6 +129,94 @@ MTPROTO_MEDIA_CACHE_TTL = 1500  # 25 minutes (refresh before file reference expi
 TELETHON_SESSION_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "reelgram_bot"
 )
+
+# Shared RAM block cache + in-flight deduplication (eliminates iPhone/Safari multi-Range stalls)
+_block_cache: "OrderedDict[Tuple[str, int], bytes]" = OrderedDict()
+_block_inflight: Dict[Tuple[str, int], asyncio.Future] = {}
+_mtproto_fetch_sem: Optional[asyncio.Semaphore] = None
+
+# Legacy Bot API small RAM head cache (helps old videos start fast on iPhone)
+_legacy_head_cache: "OrderedDict[str, Tuple[bytes, int, str, float]]" = OrderedDict()
+LEGACY_HEAD_BYTES = 512 * 1024
+LEGACY_HEAD_MAX = 24
+
+
+def _log(msg: str) -> None:
+    print(f"[Reelgram] {msg}", flush=True)
+
+
+def _disk_cache_path(cache_key: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", cache_key)
+    return os.path.join(STREAM_CACHE_DIR, f"{safe}.bin")
+
+
+def _prune_disk_cache() -> None:
+    try:
+        entries = []
+        total = 0
+        for name in os.listdir(STREAM_CACHE_DIR):
+            fpath = os.path.join(STREAM_CACHE_DIR, name)
+            if not os.path.isfile(fpath) or name.endswith(".part"):
+                continue
+            try:
+                st = os.stat(fpath)
+                entries.append((st.st_mtime, st.st_size, fpath))
+                total += st.st_size
+            except OSError:
+                continue
+        if total <= STREAM_CACHE_MAX_BYTES:
+            return
+        entries.sort(key=lambda x: x[0])  # oldest first (LRU)
+        for _, sz, fpath in entries:
+            if total <= int(STREAM_CACHE_MAX_BYTES * 0.85):
+                break
+            try:
+                os.remove(fpath)
+                total -= sz
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _save_file_to_disk_cache(cache_key: str, src_path: str) -> None:
+    try:
+        if not os.path.exists(src_path):
+            return
+        sz = os.path.getsize(src_path)
+        if sz <= 0 or sz > STREAM_CACHE_FILE_MAX_BYTES:
+            return
+        dst = _disk_cache_path(cache_key)
+        tmp = f"{dst}.{uuid.uuid4().hex}.part"
+        shutil.copyfile(src_path, tmp)
+        os.replace(tmp, dst)
+        _prune_disk_cache()
+    except Exception:
+        pass
+
+
+def _get_valid_disk_cache(cache_key: str, expected_size: int) -> Optional[str]:
+    fpath = _disk_cache_path(cache_key)
+    try:
+        if os.path.isfile(fpath) and os.path.getsize(fpath) == expected_size:
+            os.utime(fpath, None)
+            return fpath
+    except OSError:
+        pass
+    return None
+
+
+def _remove_disk_cache_for_file_id(tg_file_id: str) -> None:
+    parsed = parse_mtproto_file_id(tg_file_id)
+    if not parsed:
+        return
+    cache_key = f"{parsed[0]}:{parsed[1]}"
+    fpath = _disk_cache_path(cache_key)
+    try:
+        if os.path.exists(fpath):
+            os.remove(fpath)
+    except OSError:
+        pass
 
 
 async def get_telethon_client():
@@ -172,14 +279,19 @@ def _run_on_main_loop(coro):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _main_loop, _tg_client_lock
+    global _main_loop, _tg_client_lock, _mtproto_fetch_sem
     _main_loop = asyncio.get_running_loop()
     _tg_client_lock = asyncio.Lock()
+    _mtproto_fetch_sem = asyncio.Semaphore(MTPROTO_WORKERS)
+    _log(
+        f"Starting v3.1.0-mtproto-fast | mtproto={MTPROTO_ENABLED} | "
+        f"cryptg={CRYPTG_ENABLED} | workers={MTPROTO_WORKERS}"
+    )
     if MTPROTO_ENABLED:
         try:
             await get_telethon_client()
         except Exception as exc:
-            print(f"[MTProto] Startup connect warning (will retry on request): {exc}")
+            _log(f"MTProto startup warning (will retry on request): {exc}")
     yield
     if _tg_client is not None:
         try:
@@ -188,7 +300,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Reelgram Backend API", version="3.0.0-mtproto", lifespan=lifespan)
+app = FastAPI(title="Reelgram Backend API", version="3.1.0-mtproto-fast", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -196,7 +308,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type", "ETag"],
 )
 
 # Thread-local keep-alive HTTP sessions (for legacy Bot API files)
@@ -215,7 +327,7 @@ def get_tg_session() -> requests.Session:
     session = getattr(_tg_local, "session", None)
     if session is None:
         session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=6, pool_maxsize=12, max_retries=1)
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=1)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         _tg_local.session = session
@@ -718,7 +830,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     audio_args = (
         ["-c:a", "copy"]
         if audio_codec == "aac"
-        else ["-c:a", "aac", "-b:a", "256k"]
+        else ["-c:a", "aac", "-b:a", "192k"]
     )
     crf_path = os.path.join(tmpdir, f"hq_{uuid.uuid4().hex}.mp4")
     cmd = [
@@ -730,11 +842,11 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-crf",
-        "18",
+        "20",
         "-threads",
-        "2",
+        "4",
         "-pix_fmt",
         "yuv420p",
         *audio_args,
@@ -838,7 +950,11 @@ async def _upload_file_mtproto(
         thumb=thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
         part_size_kb=512,
     )
-    return f"mtproto:{target_channel}:{msg.id}", msg.id
+    tg_file_id = f"mtproto:{target_channel}:{msg.id}"
+    # Warm local disk cache immediately with zero extra bandwidth
+    if not is_image:
+        _save_file_to_disk_cache(f"{target_channel}:{msg.id}", file_path)
+    return tg_file_id, msg.id
 
 
 def upload_file_to_telegram(
@@ -862,6 +978,7 @@ def upload_file_to_telegram(
         )
 
     if MTPROTO_ENABLED:
+        _log(f"Uploading {round(file_size / (1024 * 1024), 2)} MB via MTProto...")
         vmeta = None if is_image else probe_video_info(file_path)
         return _run_on_main_loop(
             _upload_file_mtproto(
@@ -972,7 +1089,7 @@ def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
     return "video/mp4"
 
 
-# ==================== MTPROTO RANGE STREAMING ====================
+# ==================== PARALLEL MTPROTO + DISK/RAM CACHE STREAMING ====================
 def _parse_range_header(range_header: str, total_size: int) -> Optional[Tuple[int, int]]:
     m = re.match(r"bytes=(\d*)-(\d*)", (range_header or "").strip(), re.I)
     if not m:
@@ -1037,6 +1154,120 @@ async def get_mtproto_media_info(
     return msg.media, file_size, content_type
 
 
+def _put_block_cache(bkey: Tuple[str, int], data: bytes) -> None:
+    if not data:
+        return
+    _block_cache[bkey] = data
+    _block_cache.move_to_end(bkey)
+    while len(_block_cache) > BLOCK_CACHE_MAX_BLOCKS:
+        _block_cache.popitem(last=False)
+
+
+async def _fetch_mtproto_block(
+    channel_id: str,
+    msg_id: int,
+    row: Dict[str, Any],
+    media: Any,
+    total_size: int,
+    block_offset: int,
+) -> bytes:
+    cache_key = f"{channel_id}:{msg_id}"
+    bkey = (cache_key, block_offset)
+
+    cached = _block_cache.get(bkey)
+    if cached is not None:
+        _block_cache.move_to_end(bkey)
+        return cached
+
+    inflight = _block_inflight.get(bkey)
+    if inflight is not None:
+        return await asyncio.shield(inflight)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    _block_inflight[bkey] = fut
+
+    async def _do_fetch() -> None:
+        nonlocal media
+        sem = _mtproto_fetch_sem or asyncio.Semaphore(MTPROTO_WORKERS)
+        expected = min(MTPROTO_BLOCK_SIZE, max(0, total_size - block_offset))
+        if expected <= 0:
+            if not fut.done():
+                fut.set_result(b"")
+            return
+        try:
+            async with sem:
+                client = await get_telethon_client()
+                for attempt in range(2):
+                    buf = bytearray()
+                    try:
+                        async for chunk in client.iter_download(
+                            media,
+                            offset=block_offset,
+                            request_size=MTPROTO_BLOCK_SIZE,
+                        ):
+                            if not chunk:
+                                break
+                            if not buf and len(chunk) >= expected:
+                                result = chunk[:expected]
+                                _put_block_cache(bkey, result)
+                                if not fut.done():
+                                    fut.set_result(result)
+                                return
+                            buf.extend(chunk)
+                            if len(buf) >= expected:
+                                break
+                        result = bytes(buf[:expected])
+                        _put_block_cache(bkey, result)
+                        if not fut.done():
+                            fut.set_result(result)
+                        return
+                    except FileReferenceExpiredError:
+                        if attempt == 0:
+                            media, _, _ = await get_mtproto_media_info(
+                                channel_id, msg_id, row, force_refresh=True
+                            )
+                            continue
+                        raise
+        except Exception as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+        finally:
+            _block_inflight.pop(bkey, None)
+
+    asyncio.create_task(_do_fetch())
+    return await asyncio.shield(fut)
+
+
+def _stream_local_file_range(
+    fpath: str,
+    start: int,
+    end: int,
+    status_code: int,
+    content_type: str,
+    resp_headers: Dict[str, str],
+) -> StreamingResponse:
+    bytes_needed = (end - start) + 1
+
+    def iter_disk():
+        sent = 0
+        with open(fpath, "rb") as f:
+            f.seek(start)
+            while sent < bytes_needed:
+                chunk = f.read(min(512 * 1024, bytes_needed - sent))
+                if not chunk:
+                    break
+                yield chunk
+                sent += len(chunk)
+
+    return StreamingResponse(
+        iter_disk(),
+        status_code=status_code,
+        media_type=content_type,
+        headers=resp_headers,
+    )
+
+
 async def stream_mtproto_media(
     channel_id: str,
     msg_id: int,
@@ -1063,9 +1294,12 @@ async def stream_mtproto_media(
         status_code = 206
 
     bytes_needed = (end - start) + 1
+    cache_key = f"{channel_id}:{msg_id}"
+    etag = f'"{channel_id}-{msg_id}-{total_size}"'
     resp_headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(bytes_needed),
+        "ETag": etag,
         "Cache-Control": "public, max-age=86400",
         "X-Accel-Buffering": "no",
     }
@@ -1079,63 +1313,136 @@ async def stream_mtproto_media(
             headers=resp_headers,
         )
 
-    # Pick MTProto-aligned request_size (must divide 1 MB and be a multiple of 4096)
-    if bytes_needed <= 4096:
-        req_size = 4096
-    elif bytes_needed <= 64 * 1024:
-        req_size = 64 * 1024
-    else:
-        req_size = 512 * 1024
+    # Fast Path 0: Serve directly from Termux local disk cache (zero Telegram wait!)
+    disk_path = _get_valid_disk_cache(cache_key, total_size)
+    if disk_path:
+        return _stream_local_file_range(
+            disk_path, start, end, status_code, content_type, resp_headers
+        )
 
-    aligned_offset = (start // req_size) * req_size
-    skip_bytes = start - aligned_offset
+    # Fast Path 1: Small probe / header request inside Block 0 (iPhone Safari bytes=0-1 etc.)
+    if start < MTPROTO_BLOCK_SIZE and end < MTPROTO_BLOCK_SIZE:
+        blk0 = await _fetch_mtproto_block(channel_id, msg_id, row, media, total_size, 0)
+        # Warm Block 1 in background so next Safari request hits RAM instantly
+        if total_size > MTPROTO_BLOCK_SIZE and (cache_key, MTPROTO_BLOCK_SIZE) not in _block_cache:
+            asyncio.create_task(
+                _fetch_mtproto_block(
+                    channel_id, msg_id, row, media, total_size, MTPROTO_BLOCK_SIZE
+                )
+            )
+        return Response(
+            content=blk0[start : end + 1],
+            status_code=status_code,
+            media_type=content_type,
+            headers=resp_headers,
+        )
 
-    async def iter_mtproto_bytes():
-        nonlocal media
-        client = await get_telethon_client()
-        for attempt in range(2):
-            sent = 0
-            remaining_skip = skip_bytes
+    # Fast Path 2: Parallel 4-worker pipelined MTProto stream with shared 32 MB RAM block cache
+    # If streaming the full file (0 -> EOF) and <= disk cache cap, capture to disk for instant future plays
+    capture_to_disk = (
+        start == 0
+        and end == total_size - 1
+        and total_size <= STREAM_CACHE_FILE_MAX_BYTES
+    )
+
+    async def iter_mtproto_parallel():
+        aligned_start = (start // MTPROTO_BLOCK_SIZE) * MTPROTO_BLOCK_SIZE
+        skip_first = start - aligned_start
+        next_off = aligned_start
+        sent = 0
+        pending: "deque[Tuple[int, asyncio.Task]]" = deque()
+
+        part_path = None
+        part_file = None
+        if capture_to_disk:
             try:
-                async for chunk in client.iter_download(
-                    media,
-                    offset=aligned_offset,
-                    request_size=req_size,
-                ):
-                    if not chunk:
-                        break
-                    if remaining_skip > 0:
-                        if len(chunk) <= remaining_skip:
-                            remaining_skip -= len(chunk)
-                            continue
-                        chunk = chunk[remaining_skip:]
-                        remaining_skip = 0
+                part_path = f"{_disk_cache_path(cache_key)}.{uuid.uuid4().hex}.part"
+                part_file = open(part_path, "wb")
+            except OSError:
+                part_path = None
+                part_file = None
 
-                    remaining_needed = bytes_needed - sent
-                    if remaining_needed <= 0:
-                        break
-                    if len(chunk) > remaining_needed:
-                        chunk = chunk[:remaining_needed]
+        def fill_window() -> None:
+            nonlocal next_off
+            # Prefetch slightly past `end` (2 blocks) so iPhone's next sequential Range request hits RAM!
+            prefetch_limit = min(total_size - 1, end + (2 * MTPROTO_BLOCK_SIZE))
+            while len(pending) < MTPROTO_PREFETCH_BLOCKS and next_off <= prefetch_limit:
+                off = next_off
+                task = asyncio.create_task(
+                    _fetch_mtproto_block(channel_id, msg_id, row, media, total_size, off)
+                )
+                pending.append((off, task))
+                next_off += MTPROTO_BLOCK_SIZE
 
-                    yield chunk
-                    sent += len(chunk)
-                    if sent >= bytes_needed:
-                        break
-                return
-            except FileReferenceExpiredError:
-                if attempt == 0 and sent == 0:
-                    media, _, _ = await get_mtproto_media_info(
-                        channel_id, msg_id, row, force_refresh=True
-                    )
+        try:
+            fill_window()
+            while pending and sent < bytes_needed:
+                blk_off, task = pending.popleft()
+                if blk_off > end:
+                    # Extra lookahead block: let it finish populating RAM cache in background
+                    break
+                fill_window()
+                data = await task
+                if not data:
+                    break
+
+                if blk_off == aligned_start and skip_first > 0:
+                    data = data[skip_first:]
+                remaining = bytes_needed - sent
+                if len(data) > remaining:
+                    data = data[:remaining]
+                if not data:
+                    break
+
+                if part_file is not None:
+                    try:
+                        part_file.write(data)
+                    except OSError:
+                        try:
+                            part_file.close()
+                        except Exception:
+                            pass
+                        part_file = None
+
+                yield data
+                sent += len(data)
+
+            if part_file is not None:
+                part_file.close()
+                part_file = None
+                if sent == total_size and part_path:
+                    try:
+                        os.replace(part_path, _disk_cache_path(cache_key))
+                        part_path = None
+                        _prune_disk_cache()
+                    except OSError:
+                        pass
+        except (asyncio.CancelledError, GeneratorExit):
+            return
+        except Exception:
+            return
+        finally:
+            if part_file is not None:
+                try:
+                    part_file.close()
+                except Exception:
+                    pass
+            if part_path and os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
+            # Cancel tasks beyond 2 blocks ahead; keep 1-2 immediate blocks warming RAM for iPhone
+            kept = 0
+            for _, t in pending:
+                if kept < 2:
+                    kept += 1
                     continue
-                return
-            except (asyncio.CancelledError, GeneratorExit):
-                return
-            except Exception:
-                return
+                if not t.done():
+                    t.cancel()
 
     return StreamingResponse(
-        iter_mtproto_bytes(),
+        iter_mtproto_parallel(),
         status_code=status_code,
         media_type=content_type,
         headers=resp_headers,
@@ -1636,6 +1943,7 @@ def _finalize_uploaded_file(
 ) -> Dict[str, Any]:
     local_thumb: Optional[str] = None
     if not is_image:
+        _log("Optimizing uploaded video for faststart...")
         local_path = optimize_video_for_fast_stream(local_path, tmpdir)
         thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
         if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
@@ -1701,9 +2009,12 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "3.0.0-mtproto",
+        "version": "3.1.0-mtproto-fast",
         "mtproto_enabled": MTPROTO_ENABLED,
+        "cryptg_enabled": CRYPTG_ENABLED,
+        "mtproto_workers": MTPROTO_WORKERS,
         "upload_limit_mb": TG_UPLOAD_LIMIT_BYTES // (1024 * 1024),
+        "stream_cache_max_mb": STREAM_CACHE_MAX_BYTES // (1024 * 1024),
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
@@ -1744,6 +2055,7 @@ def process_reel(payload: ProcessReelRequest):
                         tmpdir=tmpdir,
                     )
 
+                _log(f"Downloading ({platform}): {url}")
                 video_path, info = download_video_with_ytdlp(
                     url, tmpdir, platform=platform, cookies_path=cookies_path
                 )
@@ -1779,6 +2091,7 @@ def process_reel(payload: ProcessReelRequest):
                         )
                 raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
 
+            _log("Optimizing video for faststart...")
             video_path = optimize_video_for_fast_stream(video_path, tmpdir)
 
             thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
@@ -1839,6 +2152,7 @@ def process_reel(payload: ProcessReelRequest):
             }
             inserted = safe_insert_user_reel(row)
             saved = attach_telegram_links(inserted, target_channel, message_id=msg_id)
+            _log(f"Saved reel #{saved.get('id')} ({category})")
             return {"status": "ok", "media_type": "video", "reel": saved}
     except HTTPException:
         raise
@@ -2023,6 +2337,51 @@ def get_reel_telegram_link(reel_id: str):
     }
 
 
+def _fetch_legacy_head(tg_file_id: str, row: Dict[str, Any]) -> Optional[Tuple[bytes, int, str]]:
+    now = time.time()
+    with _cache_lock:
+        cached = _legacy_head_cache.get(tg_file_id)
+        if cached and cached[3] > now:
+            _legacy_head_cache.move_to_end(tg_file_id)
+            return cached[0], cached[1], cached[2]
+
+    tg_session = get_tg_session()
+    tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
+    resp = tg_session.get(
+        tg_url,
+        headers={"Range": f"bytes=0-{LEGACY_HEAD_BYTES - 1}"},
+        timeout=30,
+    )
+    if resp.status_code in (401, 403, 404):
+        tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
+        resp = tg_session.get(
+            tg_url,
+            headers={"Range": f"bytes=0-{LEGACY_HEAD_BYTES - 1}"},
+            timeout=30,
+        )
+    if resp.status_code not in (200, 206) or not resp.content:
+        return None
+
+    total_size = 0
+    cr = resp.headers.get("Content-Range") or ""
+    m = re.search(r"/(\d+)$", cr)
+    if m:
+        total_size = int(m.group(1))
+    elif resp.status_code == 200:
+        total_size = len(resp.content)
+    if total_size <= 0:
+        return None
+
+    ctype = detect_content_type(tg_path, row)
+    head_bytes = resp.content
+    with _cache_lock:
+        _legacy_head_cache[tg_file_id] = (head_bytes, total_size, ctype, now + TG_FILE_CACHE_TTL)
+        _legacy_head_cache.move_to_end(tg_file_id)
+        while len(_legacy_head_cache) > LEGACY_HEAD_MAX:
+            _legacy_head_cache.popitem(last=False)
+    return head_bytes, total_size, ctype
+
+
 def _open_legacy_bot_stream(tg_file_id: str, req_headers: Dict[str, str]):
     tg_session = get_tg_session()
     tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
@@ -2047,7 +2406,7 @@ async def stream_reel(reel_id: str, request: Request):
             return RedirectResponse(url=fallback_url)
         raise HTTPException(status_code=404, detail="Media file not found.")
 
-    # 1) New 2 GB MTProto media
+    # 1) New 2 GB MTProto media (4-worker parallel + RAM block cache + local disk cache)
     parsed_mt = parse_mtproto_file_id(tg_file_id)
     if parsed_mt:
         if not MTPROTO_ENABLED:
@@ -2055,8 +2414,40 @@ async def stream_reel(reel_id: str, request: Request):
         mt_ch, mt_msg_id = parsed_mt
         return await stream_mtproto_media(mt_ch, mt_msg_id, row, request)
 
-    # 2) Legacy Bot API media (with automatic MTProto fallback for old >20 MB files)
+    # 2) Legacy Bot API media (with iPhone RAM head cache + MTProto fallback for >20 MB files)
     range_header = request.headers.get("range")
+    if range_header and request.method == "GET":
+        m_small = re.match(r"bytes=(\d+)-(\d+)$", range_header.strip(), re.I)
+        if m_small and int(m_small.group(2)) < LEGACY_HEAD_BYTES:
+            try:
+                head_res = await run_in_threadpool(_fetch_legacy_head, tg_file_id, row)
+            except HTTPException as exc:
+                if exc.status_code == 413 and MTPROTO_ENABLED:
+                    msg_link = await run_in_threadpool(fetch_reel_tg_message_link, reel_id)
+                    parsed_link = parse_tg_message_link(msg_link)
+                    if parsed_link:
+                        return await stream_mtproto_media(parsed_link[0], parsed_link[1], row, request)
+                head_res = None
+            if head_res is not None:
+                head_bytes, total_size, ctype = head_res
+                s_idx = int(m_small.group(1))
+                e_idx = min(int(m_small.group(2)), total_size - 1)
+                if s_idx <= e_idx < len(head_bytes):
+                    part = head_bytes[s_idx : e_idx + 1]
+                    return Response(
+                        content=part,
+                        status_code=206,
+                        media_type=ctype,
+                        headers={
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": f"bytes {s_idx}-{e_idx}/{total_size}",
+                            "Content-Length": str(len(part)),
+                            "ETag": f'"legacy-{reel_id}-{total_size}"',
+                            "Cache-Control": "public, max-age=86400",
+                            "X-Accel-Buffering": "no",
+                        },
+                    )
+
     req_headers = {"Range": range_header} if range_header else {}
     try:
         upstream, tg_path = await run_in_threadpool(
@@ -2078,6 +2469,7 @@ async def stream_reel(reel_id: str, request: Request):
     content_type = detect_content_type(tg_path, row)
     resp_headers = {
         "Accept-Ranges": "bytes",
+        "ETag": f'"legacy-{reel_id}"',
         "Cache-Control": "public, max-age=86400",
         "X-Accel-Buffering": "no",
     }
@@ -2095,7 +2487,7 @@ async def stream_reel(reel_id: str, request: Request):
 
     def iter_bytes():
         try:
-            for chunk in upstream.iter_content(chunk_size=1024 * 256):
+            for chunk in upstream.iter_content(chunk_size=1024 * 512):
                 if chunk:
                     yield chunk
         except requests.RequestException:
@@ -2128,8 +2520,11 @@ def update_reel_category(reel_id: str, payload: UpdateCategoryRequest):
 
 @app.delete("/api/reels/{reel_id}")
 def delete_reel(reel_id: str, user_id: Optional[str] = Query(default=None)):
+    existing = get_reel_row_cached(reel_id)
     res = supabase.table("user_reels").delete().eq("id", reel_id).execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Reel not found.")
+    if existing and existing.get("tg_file_id"):
+        _remove_disk_cache_for_file_id(str(existing["tg_file_id"]))
     invalidate_reel_cache(reel_id)
     return {"status": "ok", "deleted_id": reel_id}
