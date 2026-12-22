@@ -284,7 +284,7 @@ async def lifespan(app: FastAPI):
     _tg_client_lock = asyncio.Lock()
     _mtproto_fetch_sem = asyncio.Semaphore(MTPROTO_WORKERS)
     _log(
-        f"Starting v3.1.0-mtproto-fast | mtproto={MTPROTO_ENABLED} | "
+        f"Starting v3.2.0-async-progress | mtproto={MTPROTO_ENABLED} | "
         f"cryptg={CRYPTG_ENABLED} | workers={MTPROTO_WORKERS}"
     )
     if MTPROTO_ENABLED:
@@ -300,7 +300,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Reelgram Backend API", version="3.1.0-mtproto-fast", lifespan=lifespan)
+app = FastAPI(title="Reelgram Backend API", version="3.2.0-async-progress", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -919,6 +919,7 @@ async def _upload_file_mtproto(
     target_channel: str,
     thumb_path: Optional[str] = None,
     video_meta: Optional[Dict[str, Any]] = None,
+    progress_cb: Optional[Any] = None,
 ) -> Tuple[str, int]:
     client = await get_telethon_client()
     entity = await resolve_telethon_entity(client, target_channel)
@@ -940,20 +941,22 @@ async def _upload_file_mtproto(
                 )
             ]
 
-    msg = await client.send_file(
-        entity,
-        file=file_path,
-        caption=safe_caption,
-        force_document=is_image,
-        supports_streaming=(not is_image),
-        attributes=attributes,
-        thumb=thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
-        part_size_kb=512,
-    )
+    send_kwargs: Dict[str, Any] = {
+        "file": file_path,
+        "caption": safe_caption,
+        "force_document": is_image,
+        "supports_streaming": (not is_image),
+        "attributes": attributes,
+        "thumb": thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
+        "part_size_kb": 512,
+    }
+    if progress_cb is not None:
+        send_kwargs["progress_callback"] = progress_cb
+    msg = await client.send_file(entity, **send_kwargs)
     tg_file_id = f"mtproto:{target_channel}:{msg.id}"
-    # Warm local disk cache immediately with zero extra bandwidth
+    # Warm local disk cache off the main asyncio loop so active streams stay smooth
     if not is_image:
-        _save_file_to_disk_cache(f"{target_channel}:{msg.id}", file_path)
+        await asyncio.to_thread(_save_file_to_disk_cache, f"{target_channel}:{msg.id}", file_path)
     return tg_file_id, msg.id
 
 
@@ -963,6 +966,7 @@ def upload_file_to_telegram(
     is_image: bool = False,
     channel_id: Optional[str] = None,
     thumb_path: Optional[str] = None,
+    progress_cb: Optional[Any] = None,
 ) -> Tuple[str, Optional[int]]:
     target_channel = (channel_id or TELEGRAM_CHANNEL_ID or "").strip()
     if not TELEGRAM_BOT_TOKEN or not target_channel:
@@ -988,6 +992,7 @@ def upload_file_to_telegram(
                 target_channel=target_channel,
                 thumb_path=thumb_path,
                 video_meta=vmeta,
+                progress_cb=progress_cb,
             )
         )
 
@@ -1338,7 +1343,6 @@ async def stream_mtproto_media(
         )
 
     # Fast Path 2: Parallel 4-worker pipelined MTProto stream with shared 32 MB RAM block cache
-    # If streaming the full file (0 -> EOF) and <= disk cache cap, capture to disk for instant future plays
     capture_to_disk = (
         start == 0
         and end == total_size - 1
@@ -1364,7 +1368,6 @@ async def stream_mtproto_media(
 
         def fill_window() -> None:
             nonlocal next_off
-            # Prefetch slightly past `end` (2 blocks) so iPhone's next sequential Range request hits RAM!
             prefetch_limit = min(total_size - 1, end + (2 * MTPROTO_BLOCK_SIZE))
             while len(pending) < MTPROTO_PREFETCH_BLOCKS and next_off <= prefetch_limit:
                 off = next_off
@@ -1379,7 +1382,6 @@ async def stream_mtproto_media(
             while pending and sent < bytes_needed:
                 blk_off, task = pending.popleft()
                 if blk_off > end:
-                    # Extra lookahead block: let it finish populating RAM cache in background
                     break
                 fill_window()
                 data = await task
@@ -1432,7 +1434,6 @@ async def stream_mtproto_media(
                     os.remove(part_path)
                 except OSError:
                     pass
-            # Cancel tasks beyond 2 blocks ahead; keep 1-2 immediate blocks warming RAM for iPhone
             kept = 0
             for _, t in pending:
                 if kept < 2:
@@ -1715,6 +1716,7 @@ def _run_ytdlp_single(
     output_dir: str,
     platform: str,
     cookies_path: Optional[str] = None,
+    progress_hook: Optional[Any] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
@@ -1739,6 +1741,8 @@ def _run_ytdlp_single(
         }
     if cookies_path and os.path.exists(cookies_path):
         ydl_opts["cookiefile"] = cookies_path
+    if progress_hook is not None:
+        ydl_opts["progress_hooks"] = [progress_hook]
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(target_url, download=True)
@@ -1769,6 +1773,7 @@ def download_video_with_ytdlp(
     output_dir: str,
     platform: str,
     cookies_path: Optional[str] = None,
+    progress_hook: Optional[Any] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     if platform == "pornhub":
         ph_key = extract_pornhub_key(url)
@@ -1793,7 +1798,7 @@ def download_video_with_ytdlp(
             last_exc: Optional[Exception] = None
             for target in targets:
                 try:
-                    return _run_ytdlp_single(target, output_dir, platform, cookies_path=cookies_path)
+                    return _run_ytdlp_single(target, output_dir, platform, cookies_path=cookies_path, progress_hook=progress_hook)
                 except Exception as exc:
                     last_exc = exc
 
@@ -1802,7 +1807,7 @@ def download_video_with_ytdlp(
             except Exception as fb_exc:
                 raise RuntimeError(f"yt-dlp error: {last_exc}; fallback error: {fb_exc}")
 
-    return _run_ytdlp_single(url, output_dir, platform, cookies_path=cookies_path)
+    return _run_ytdlp_single(url, output_dir, platform, cookies_path=cookies_path, progress_hook=progress_hook)
 
 
 def download_photos_with_gallery_dl(
@@ -1940,9 +1945,13 @@ def _finalize_uploaded_file(
     safe_category: str,
     username: str,
     title: Optional[str],
+    progress_cb: Optional[Any] = None,
+    stage_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     local_thumb: Optional[str] = None
     if not is_image:
+        if stage_cb:
+            stage_cb("optimizing", 18, "Video optimize (faststart) ho rahi hai...")
         _log("Optimizing uploaded video for faststart...")
         local_path = optimize_video_for_fast_stream(local_path, tmpdir)
         thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
@@ -1955,6 +1964,8 @@ def _finalize_uploaded_file(
     tg_caption = format_telegram_caption(base_caption, "")
     target_channel = resolve_telegram_channel_id(safe_category)
 
+    if stage_cb:
+        stage_cb("uploading", 32 if not is_image else 20, "Telegram par upload shuru ho raha hai...")
     try:
         tg_file_id, msg_id = upload_file_to_telegram(
             local_path,
@@ -1962,6 +1973,7 @@ def _finalize_uploaded_file(
             is_image=is_image,
             channel_id=target_channel,
             thumb_path=local_thumb,
+            progress_cb=progress_cb,
         )
     except HTTPException:
         raise
@@ -1985,6 +1997,8 @@ def _finalize_uploaded_file(
         except Exception:
             thumb_url = ""
 
+    if stage_cb:
+        stage_cb("saving", 95, "Database mein save ho raha hai...")
     row = {
         "user_id": safe_user_id,
         "source_url": "",
@@ -2002,6 +2016,405 @@ def _finalize_uploaded_file(
     return {"status": "ok", "media_type": "image" if is_image else "video", "reel": saved}
 
 
+# ==================== ASYNC BACKGROUND JOBS & LIVE PROGRESS ====================
+_jobs_lock = threading.Lock()
+_jobs: Dict[str, Dict[str, Any]] = {}
+JOBS_MAX = 80
+JOB_TTL_SECONDS = 3600  # Keep completed jobs for 1 hour
+
+
+def _prune_jobs_unlocked(now: float) -> None:
+    expired = [
+        jid for jid, job in _jobs.items()
+        if job.get("status") in ("done", "error")
+        and (now - float(job.get("updated_at") or 0)) > JOB_TTL_SECONDS
+    ]
+    for jid in expired:
+        _jobs.pop(jid, None)
+    if len(_jobs) > JOBS_MAX:
+        oldest = sorted(_jobs.items(), key=lambda kv: float(kv[1].get("updated_at") or 0))
+        for jid, _ in oldest[: len(_jobs) - JOBS_MAX]:
+            _jobs.pop(jid, None)
+
+
+def _create_job(kind: str, label: str, category: str = "General", dedup_key: str = "") -> Dict[str, Any]:
+    now = time.time()
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "job_id": job_id,
+        "kind": kind,
+        "dedup_key": dedup_key,
+        "label": (label or "")[:140],
+        "category": category,
+        "status": "queued",
+        "stage": "queued",
+        "progress": 2,
+        "message": "Queue mein hai...",
+        "speed": "",
+        "eta": "",
+        "bytes_done": 0,
+        "bytes_total": 0,
+        "reel": None,
+        "items": None,
+        "error": "",
+        "created_at": now,
+        "updated_at": now,
+    }
+    with _jobs_lock:
+        _prune_jobs_unlocked(now)
+        _jobs[job_id] = job
+        return dict(job)
+
+
+def _find_active_job_by_key(dedup_key: str) -> Optional[Dict[str, Any]]:
+    if not dedup_key:
+        return None
+    with _jobs_lock:
+        for job in _jobs.values():
+            if job.get("dedup_key") == dedup_key and job.get("status") in ("queued", "running"):
+                return dict(job)
+    return None
+
+
+def _update_job(job_id: str, **fields: Any) -> None:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            return
+        if "progress" in fields and fields["progress"] is not None:
+            fields["progress"] = max(0, min(100, int(fields["progress"])))
+        job.update(fields)
+        job["updated_at"] = time.time()
+
+
+def _get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    with _jobs_lock:
+        job = _jobs.get(str(job_id))
+        if not job:
+            return None
+        out = dict(job)
+        out.pop("dedup_key", None)
+        return out
+
+
+def _list_jobs(limit: int = 20) -> List[Dict[str, Any]]:
+    with _jobs_lock:
+        items = sorted(_jobs.values(), key=lambda j: float(j.get("created_at") or 0), reverse=True)[:limit]
+        result = []
+        for job in items:
+            out = dict(job)
+            out.pop("dedup_key", None)
+            result.append(out)
+        return result
+
+
+def _fmt_mb(num: float) -> str:
+    return f"{num / (1024 * 1024):.1f} MB"
+
+
+def _make_ytdlp_progress_hook(job_id: str):
+    last_ts = [0.0]
+    last_pct = [5]
+
+    def hook(d: Dict[str, Any]) -> None:
+        status = str(d.get("status") or "").lower()
+        now = time.time()
+        if status == "downloading":
+            total = float(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            done = float(d.get("downloaded_bytes") or 0)
+            ratio = (done / total) if total > 0 else 0.0
+            calc_pct = int(5 + ratio * 42)  # 5% -> 47%
+            pct = max(last_pct[0], min(47, calc_pct))
+            if pct == last_pct[0] and (now - last_ts[0]) < 0.35:
+                return
+            last_pct[0] = pct
+            last_ts[0] = now
+            spd = float(d.get("speed") or 0)
+            eta = d.get("eta")
+            spd_txt = f"{spd / (1024 * 1024):.1f} MB/s" if spd > 0 else ""
+            eta_txt = f"{int(eta)}s" if eta is not None else ""
+            if total > 0:
+                msg = f"Download {int(ratio * 100)}% ({_fmt_mb(done)} / {_fmt_mb(total)})"
+            else:
+                msg = f"Downloading... ({_fmt_mb(done)})"
+            _update_job(
+                job_id,
+                status="running",
+                stage="downloading",
+                progress=pct,
+                message=msg,
+                speed=spd_txt,
+                eta=eta_txt,
+                bytes_done=int(done),
+                bytes_total=int(total),
+            )
+        elif status == "finished":
+            _update_job(
+                job_id,
+                status="running",
+                stage="downloading",
+                progress=max(last_pct[0], 47),
+                message="Stream downloaded, merge/next step...",
+                speed="",
+                eta="",
+            )
+
+    return hook
+
+
+def _make_tg_progress_cb(job_id: str, start_pct: int = 56, end_pct: int = 93):
+    last_ts = [0.0]
+    last_pct = [start_pct]
+
+    def cb(current: int, total: int) -> None:
+        now = time.time()
+        ratio = (current / total) if total and total > 0 else 0.0
+        calc_pct = int(start_pct + ratio * (end_pct - start_pct))
+        pct = max(last_pct[0], min(end_pct, calc_pct))
+        if pct == last_pct[0] and (now - last_ts[0]) < 0.35 and (not total or current < total):
+            return
+        last_pct[0] = pct
+        last_ts[0] = now
+        if total and total > 0:
+            msg = f"Telegram upload {int(ratio * 100)}% ({_fmt_mb(current)} / {_fmt_mb(total)})"
+        else:
+            msg = f"Telegram upload... ({_fmt_mb(current)})"
+        _update_job(
+            job_id,
+            status="running",
+            stage="uploading",
+            progress=pct,
+            message=msg,
+            speed="",
+            eta="",
+            bytes_done=int(current or 0),
+            bytes_total=int(total or 0),
+        )
+
+    return cb
+
+
+def _run_process_reel_job(job_id: str, url: str, user_id: str, category: str, title: Optional[str]) -> None:
+    try:
+        platform = detect_platform(url)
+        target_channel = resolve_telegram_channel_id(category, platform=platform, source_url=url)
+        _update_job(
+            job_id,
+            status="running",
+            stage="downloading",
+            progress=5,
+            message=f"{platform.title()} se video fetch ho rahi hai...",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cookies_path = write_platform_cookies(platform, tmpdir)
+            yt_hook = _make_ytdlp_progress_hook(job_id)
+
+            try:
+                if platform == "tiktok" and re.search(r"/photo/\d+", url, re.I):
+                    _update_job(job_id, stage="downloading", progress=25, message="Photos download ho rahi hain...")
+                    res_photo = process_photo_post_via_gallery_dl(
+                        url=url,
+                        user_id=user_id,
+                        category=category,
+                        custom_title=title,
+                        platform=platform,
+                        cookies_path=cookies_path,
+                        tmpdir=tmpdir,
+                    )
+                    _update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        progress=100,
+                        message="Photos save ho gayi!",
+                        reel=res_photo.get("reel"),
+                        items=res_photo.get("items"),
+                    )
+                    return
+
+                _log(f"[Job {job_id}] Downloading ({platform}): {url}")
+                video_path, info = download_video_with_ytdlp(
+                    url, tmpdir, platform=platform, cookies_path=cookies_path, progress_hook=yt_hook
+                )
+            except HTTPException as he:
+                _update_job(job_id, status="error", stage="error", progress=100, error=str(he.detail), message=str(he.detail))
+                return
+            except Exception as ytdlp_err:
+                err_txt = str(ytdlp_err).lower()
+                should_try_photos = is_photo_fallback_supported(url) and (
+                    "no video" in err_txt
+                    or "no formats" in err_txt
+                    or "unsupported url" in err_txt
+                    or "/p/" in url.lower()
+                    or "/photo/" in url.lower()
+                )
+                if should_try_photos:
+                    try:
+                        _update_job(job_id, stage="downloading", progress=30, message="Photos try ho rahi hain...")
+                        res_photo = process_photo_post_via_gallery_dl(
+                            url=url,
+                            user_id=user_id,
+                            category=category,
+                            custom_title=title,
+                            platform=platform,
+                            cookies_path=cookies_path,
+                            tmpdir=tmpdir,
+                        )
+                        _update_job(
+                            job_id,
+                            status="done",
+                            stage="done",
+                            progress=100,
+                            message="Photos save ho gayi!",
+                            reel=res_photo.get("reel"),
+                            items=res_photo.get("items"),
+                        )
+                        return
+                    except HTTPException as he:
+                        _update_job(job_id, status="error", stage="error", progress=100, error=str(he.detail), message=str(he.detail))
+                        return
+                    except Exception as gdl_err:
+                        err_msg = f"Video aur Photo dono download nahi ho sake: {gdl_err}"
+                        _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
+                        return
+                err_msg = f"Download failed: {str(ytdlp_err)[:350]}"
+                _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
+                return
+
+            _update_job(job_id, stage="optimizing", progress=50, message="Video optimize (faststart) ho rahi hai...", speed="", eta="")
+            video_path = optimize_video_for_fast_stream(video_path, tmpdir)
+
+            _update_job(job_id, stage="thumbnail", progress=54, message="Thumbnail ban raha hai...")
+            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+            local_thumb: Optional[str] = None
+            thumb_headers = (
+                {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"}
+                if platform == "pornhub"
+                else None
+            )
+            if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
+                local_thumb = thumb_jpg
+            elif info.get("thumbnail"):
+                local_thumb = download_remote_thumbnail(
+                    str(info["thumbnail"]), tmpdir, headers=thumb_headers
+                )
+
+            username = pick_best_username(info, url, platform)
+            raw_title_text = (title or info.get("title") or info.get("description") or "").strip()
+            raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
+            final_title = clean_caption(raw_title, username, fallback=f"{platform.title()} Video")
+
+            base_caption = f"{username} | {category} | {final_title}"
+            tg_caption = format_telegram_caption(base_caption, url)
+            tg_cb = _make_tg_progress_cb(job_id, start_pct=56, end_pct=93)
+            _update_job(job_id, stage="uploading", progress=56, message="Telegram par upload shuru ho raha hai...")
+            try:
+                tg_file_id, msg_id = upload_file_to_telegram(
+                    video_path,
+                    caption=tg_caption,
+                    is_image=False,
+                    channel_id=target_channel,
+                    thumb_path=local_thumb,
+                    progress_cb=tg_cb,
+                )
+            except HTTPException as he:
+                _update_job(job_id, status="error", stage="error", progress=100, error=str(he.detail), message=str(he.detail))
+                return
+            except Exception as tg_err:
+                err_msg = f"Telegram upload error: {tg_err}"
+                _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
+                return
+
+            _update_job(job_id, stage="saving", progress=95, message="Database mein save ho raha hai...")
+            tg_link = build_tg_channel_link(target_channel, message_id=msg_id)
+            thumb_url = ""
+            if local_thumb:
+                try:
+                    thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
+                except Exception:
+                    thumb_url = str(info.get("thumbnail") or "")
+            elif info.get("thumbnail"):
+                thumb_url = str(info["thumbnail"])
+
+            row = {
+                "user_id": user_id,
+                "source_url": url,
+                "ig_username": username,
+                "ai_title": final_title,
+                "category": category,
+                "tg_file_id": tg_file_id,
+                "tg_message_link": tg_link,
+                "thumbnail_url": thumb_url,
+                "video_url": "",
+                "media_type": "video",
+            }
+            inserted = safe_insert_user_reel(row)
+            saved = attach_telegram_links(inserted, target_channel, message_id=msg_id)
+            _log(f"[Job {job_id}] Saved reel #{saved.get('id')} ({category})")
+            _update_job(
+                job_id,
+                status="done",
+                stage="done",
+                progress=100,
+                message="Saved successfully!",
+                reel=saved,
+            )
+    except HTTPException as he:
+        _update_job(job_id, status="error", stage="error", progress=100, error=str(he.detail), message=str(he.detail))
+    except Exception as exc:
+        err_msg = f"Process failed: {str(exc)[:250]}"
+        _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
+
+
+def _run_upload_file_job(
+    job_id: str,
+    local_path: str,
+    tmpdir: str,
+    filename: str,
+    content_type: Optional[str],
+    is_image: bool,
+    safe_user_id: str,
+    safe_category: str,
+    username: str,
+    title: Optional[str],
+) -> None:
+    try:
+        tg_cb = _make_tg_progress_cb(job_id, start_pct=20 if is_image else 32, end_pct=93)
+
+        def stage_cb(stage: str, pct: int, msg: str) -> None:
+            _update_job(job_id, status="running", stage=stage, progress=pct, message=msg)
+
+        res = _finalize_uploaded_file(
+            local_path=local_path,
+            tmpdir=tmpdir,
+            filename=filename,
+            content_type=content_type,
+            is_image=is_image,
+            safe_user_id=safe_user_id,
+            safe_category=safe_category,
+            username=username,
+            title=title,
+            progress_cb=tg_cb,
+            stage_cb=stage_cb,
+        )
+        _update_job(
+            job_id,
+            status="done",
+            stage="done",
+            progress=100,
+            message="Uploaded successfully!",
+            reel=res.get("reel"),
+        )
+    except HTTPException as he:
+        _update_job(job_id, status="error", stage="error", progress=100, error=str(he.detail), message=str(he.detail))
+    except Exception as exc:
+        err_msg = f"Upload failed: {str(exc)[:250]}"
+        _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 # ==================== ROUTES ====================
 @app.get("/")
 @app.get("/health")
@@ -2009,7 +2422,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "3.1.0-mtproto-fast",
+        "version": "3.2.0-async-progress",
         "mtproto_enabled": MTPROTO_ENABLED,
         "cryptg_enabled": CRYPTG_ENABLED,
         "mtproto_workers": MTPROTO_WORKERS,
@@ -2215,6 +2628,119 @@ async def upload_reel_file(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(exc)[:250]}")
+
+
+@app.post("/api/reels/process-async")
+def process_reel_async(payload: ProcessReelRequest):
+    url = (payload.url or "").strip()
+    if not url or not re.match(r"^https?://", url, re.I):
+        raise HTTPException(status_code=400, detail="Valid http/https URL bhejein.")
+
+    user_id = (payload.user_id or "default-user").strip() or "default-user"
+    platform = detect_platform(url)
+    category = ADULT_CATEGORY if platform == "pornhub" else clean_category(payload.category)
+    dedup_key = f"{user_id}:{extract_media_key(url) or normalize_url_comparable(url)}"
+
+    existing_job = _find_active_job_by_key(dedup_key)
+    if existing_job:
+        out = dict(existing_job)
+        out.pop("dedup_key", None)
+        return {"status": "ok", "job_id": out["job_id"], "job": out, "reused": True}
+
+    dup = find_existing_duplicate(url, user_id)
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": f"Already saved in {dup.get('category') or 'General'}."},
+        )
+
+    job = _create_job(kind="link", label=payload.title or url, category=category, dedup_key=dedup_key)
+    t = threading.Thread(
+        target=_run_process_reel_job,
+        args=(job["job_id"], url, user_id, category, payload.title),
+        daemon=True,
+    )
+    t.start()
+    out = dict(job)
+    out.pop("dedup_key", None)
+    return {"status": "ok", "job_id": out["job_id"], "job": out}
+
+
+@app.post("/api/reels/upload-async")
+async def upload_reel_file_async(
+    file: UploadFile = File(...),
+    user_id: str = Form("default-user"),
+    category: str = Form("General"),
+    title: Optional[str] = Form(None),
+    creator: Optional[str] = Form(None),
+):
+    safe_user_id = (user_id or "default-user").strip() or "default-user"
+    safe_category = clean_category(category)
+    username = clean_username(creator, fallback="@uploaded")
+    ctype = (file.content_type or "").lower()
+    ext = Path(file.filename or "").suffix.lower()
+    is_image = ctype.startswith("image/") or ext in IMAGE_EXTS
+    if not ext:
+        ext = ".jpg" if is_image else ".mp4"
+
+    tmpdir = tempfile.mkdtemp(prefix="reelgram_up_")
+    try:
+        local_path = os.path.join(tmpdir, f"upload_{uuid.uuid4().hex}{ext}")
+        total_bytes = 0
+        with open(local_path, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > TG_UPLOAD_LIMIT_BYTES:
+                    lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File {lim_mb} MB Telegram limit se badi hai.",
+                    )
+                out.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Empty file received.")
+
+        job = _create_job(kind="upload", label=title or file.filename or "Upload", category=safe_category)
+        t = threading.Thread(
+            target=_run_upload_file_job,
+            args=(
+                job["job_id"],
+                local_path,
+                tmpdir,
+                file.filename or "",
+                file.content_type,
+                is_image,
+                safe_user_id,
+                safe_category,
+                username,
+                title,
+            ),
+            daemon=True,
+        )
+        t.start()
+        out = dict(job)
+        out.pop("dedup_key", None)
+        return {"status": "ok", "job_id": out["job_id"], "job": out}
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+
+
+@app.get("/api/reels/jobs")
+def list_reel_jobs(limit: int = Query(default=15, ge=1, le=50)):
+    return {"status": "ok", "jobs": _list_jobs(limit=limit)}
+
+
+@app.get("/api/reels/jobs/{job_id}")
+def get_reel_job(job_id: str):
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found or expired.")
+    return {"status": "ok", "job": job}
 
 
 @app.post("/api/reels/fix-usernames")
