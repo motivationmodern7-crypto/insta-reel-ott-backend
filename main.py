@@ -24,6 +24,7 @@ import yt_dlp
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from requests.adapters import HTTPAdapter
 from starlette.concurrency import run_in_threadpool
@@ -3054,3 +3055,14 @@ def delete_reel(reel_id: str, user_id: Optional[str] = Query(default=None)):
         _remove_disk_cache_for_file_id(str(existing["tg_file_id"]))
     invalidate_reel_cache(reel_id)
     return {"status": "ok", "deleted_id": reel_id}
+
+# ==================== LOCAL WI-FI TURBO FRONTEND (/app/) ====================
+LOCAL_FRONTEND_DIR = os.path.expanduser(
+    (os.getenv("LOCAL_FRONTEND_DIR") or "~/reel-ott-frontend").strip()
+)
+if os.path.isdir(LOCAL_FRONTEND_DIR):
+    @app.get("/app")
+    def redirect_local_app():
+        return RedirectResponse(url="/app/")
+
+    app.mount("/app", StaticFiles(directory=LOCAL_FRONTEND_DIR, html=True), name="local-app")
