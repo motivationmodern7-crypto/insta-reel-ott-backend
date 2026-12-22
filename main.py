@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import glob
 import html as html_lib
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,6 +28,17 @@ from requests.adapters import HTTPAdapter
 from starlette.concurrency import run_in_threadpool
 from supabase import Client, create_client
 
+try:
+    from telethon import TelegramClient
+    from telethon.errors import FileReferenceExpiredError
+    from telethon.tl.types import DocumentAttributeVideo, PeerChannel
+except ImportError:
+    TelegramClient = None  # type: ignore
+    FileReferenceExpiredError = Exception  # type: ignore
+    DocumentAttributeVideo = None  # type: ignore
+    PeerChannel = None  # type: ignore
+
+
 # ==================== CONFIG & ENV VARS ====================
 SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip()
 SUPABASE_KEY = (
@@ -34,6 +47,8 @@ SUPABASE_KEY = (
     or ""
 ).strip()
 TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_API_ID = int((os.getenv("TELEGRAM_API_ID") or "0").strip() or 0)
+TELEGRAM_API_HASH = (os.getenv("TELEGRAM_API_HASH") or "").strip()
 TELEGRAM_CHANNEL_ID = (
     os.getenv("TELEGRAM_CHANNEL_ID")
     or os.getenv("TELEGRAM_CHAT_ID")
@@ -46,7 +61,7 @@ TELEGRAM_ADULT_CHANNEL_ID = (
 ).strip()
 BACKEND_PUBLIC_URL = (
     os.getenv("BACKEND_PUBLIC_URL")
-    or "https://insta-reel-ott-backend.onrender.com"
+    or "https://reelgram.dpdns.org"
 ).strip().rstrip("/")
 THUMBNAIL_BUCKET = (os.getenv("THUMBNAIL_BUCKET") or "thumbnails").strip()
 
@@ -63,8 +78,13 @@ ALLOWED_ORIGINS = (
     else [o.strip() for o in ALLOWED_ORIGINS_ENV.split(",") if o.strip()]
 )
 
-TG_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024   # Telegram multipart upload cap (50 MB)
-TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024  # Telegram getFile download cap (20 MB)
+MTPROTO_ENABLED = bool(
+    TelegramClient and TELEGRAM_API_ID and TELEGRAM_API_HASH and TELEGRAM_BOT_TOKEN
+)
+TG_BOT_API_LIMIT_BYTES = 50 * 1024 * 1024        # Standard HTTP Bot API cap (50 MB)
+TG_MTPROTO_LIMIT_BYTES = 2000 * 1024 * 1024      # Telegram MTProto bot cap (2000 MB / ~2 GB)
+TG_UPLOAD_LIMIT_BYTES = TG_MTPROTO_LIMIT_BYTES if MTPROTO_ENABLED else TG_BOT_API_LIMIT_BYTES
+TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024        # Legacy HTTP Bot API getFile cap (20 MB)
 ADULT_CATEGORY = "Adult"
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif")
@@ -80,7 +100,95 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Reelgram Backend API", version="2.13.0")
+# ==================== MTPROTO (TELETHON) RUNTIME ====================
+_main_loop: Optional[asyncio.AbstractEventLoop] = None
+_tg_client: Optional[Any] = None
+_tg_client_lock: Optional[asyncio.Lock] = None
+_tg_entity_cache: Dict[str, Any] = {}
+_mtproto_media_cache: Dict[str, Tuple[Any, int, str, float]] = {}
+MTPROTO_MEDIA_CACHE_TTL = 1500  # 25 minutes (refresh before file reference expires)
+TELETHON_SESSION_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "reelgram_bot"
+)
+
+
+async def get_telethon_client():
+    global _tg_client, _tg_client_lock
+    if not MTPROTO_ENABLED:
+        raise RuntimeError("Telethon MTProto not configured (check TELEGRAM_API_ID/HASH/BOT_TOKEN).")
+    if _tg_client_lock is None:
+        _tg_client_lock = asyncio.Lock()
+    async with _tg_client_lock:
+        if _tg_client is None:
+            _tg_client = TelegramClient(
+                TELETHON_SESSION_PATH,
+                TELEGRAM_API_ID,
+                TELEGRAM_API_HASH,
+                connection_retries=5,
+                retry_delay=2,
+                auto_reconnect=True,
+            )
+        if not _tg_client.is_connected():
+            await _tg_client.connect()
+        if not await _tg_client.is_user_authorized():
+            await _tg_client.start(bot_token=TELEGRAM_BOT_TOKEN)
+        return _tg_client
+
+
+async def resolve_telethon_entity(client: Any, channel_id: str) -> Any:
+    ch = str(channel_id or "").strip()
+    if not ch:
+        raise RuntimeError("Missing Telegram channel ID.")
+    cached = _tg_entity_cache.get(ch)
+    if cached is not None:
+        return cached
+
+    entity = None
+    if re.fullmatch(r"-?\d+", ch):
+        num_id = int(ch)
+        try:
+            entity = await client.get_input_entity(num_id)
+        except Exception:
+            try:
+                entity = await client.get_entity(num_id)
+            except Exception:
+                if ch.startswith("-100") and PeerChannel is not None:
+                    entity = await client.get_entity(PeerChannel(int(ch[4:])))
+                else:
+                    raise
+    else:
+        entity = await client.get_entity(ch)
+
+    _tg_entity_cache[ch] = entity
+    return entity
+
+
+def _run_on_main_loop(coro):
+    if _main_loop is None or _main_loop.is_closed():
+        raise RuntimeError("Server event loop is not running.")
+    fut = asyncio.run_coroutine_threadsafe(coro, _main_loop)
+    return fut.result()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _main_loop, _tg_client_lock
+    _main_loop = asyncio.get_running_loop()
+    _tg_client_lock = asyncio.Lock()
+    if MTPROTO_ENABLED:
+        try:
+            await get_telethon_client()
+        except Exception as exc:
+            print(f"[MTProto] Startup connect warning (will retry on request): {exc}")
+    yield
+    if _tg_client is not None:
+        try:
+            await _tg_client.disconnect()
+        except Exception:
+            pass
+
+
+app = FastAPI(title="Reelgram Backend API", version="3.0.0-mtproto", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -91,7 +199,7 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "Content-Type"],
 )
 
-# Thread-local keep-alive HTTP sessions (thread-safe for concurrent Range streams)
+# Thread-local keep-alive HTTP sessions (for legacy Bot API files)
 _tg_local = threading.local()
 _cache_lock = threading.Lock()
 
@@ -138,6 +246,22 @@ def get_reel_row_cached(reel_id: str) -> Optional[Dict[str, Any]]:
             _reel_row_cache.clear()
         _reel_row_cache[key] = (row, now + REEL_ROW_CACHE_TTL)
     return row
+
+
+def fetch_reel_tg_message_link(reel_id: str) -> str:
+    try:
+        res = (
+            supabase.table("user_reels")
+            .select("tg_message_link")
+            .eq("id", reel_id)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return str(res.data[0].get("tg_message_link") or "").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def invalidate_reel_cache(reel_id: str) -> None:
@@ -228,8 +352,38 @@ def build_tg_channel_link(channel_id: str, message_id: Optional[int] = None) -> 
             return f"https://t.me/c/{internal_id}/{message_id}"
         return f"https://t.me/c/{internal_id}"
     if ch.startswith("@"):
+        if message_id:
+            return f"https://t.me/{ch.lstrip('@')}/{message_id}"
         return f"https://t.me/{ch.lstrip('@')}"
     return ""
+
+
+def parse_mtproto_file_id(tg_file_id: str) -> Optional[Tuple[str, int]]:
+    raw = (tg_file_id or "").strip()
+    if not raw.startswith("mtproto:"):
+        return None
+    parts = raw.split(":", 2)
+    if len(parts) != 3:
+        return None
+    ch_id = parts[1].strip()
+    try:
+        msg_id = int(parts[2].strip())
+    except ValueError:
+        return None
+    if not ch_id or msg_id <= 0:
+        return None
+    return ch_id, msg_id
+
+
+def parse_tg_message_link(link: str) -> Optional[Tuple[str, int]]:
+    raw = (link or "").strip()
+    m_priv = re.search(r"t\.me/c/(\d+)/(\d+)", raw)
+    if m_priv:
+        return f"-100{m_priv.group(1)}", int(m_priv.group(2))
+    m_pub = re.search(r"t\.me/([A-Za-z0-9_]+)/(\d+)", raw)
+    if m_pub and m_pub.group(1).lower() != "c":
+        return f"@{m_pub.group(1)}", int(m_pub.group(2))
+    return None
 
 
 def build_stream_link(reel_id: Any) -> str:
@@ -244,14 +398,21 @@ def format_telegram_caption(base_caption: str, source_url: str = "") -> str:
     return "\n".join(p for p in parts if p)[:1024]
 
 
-def attach_telegram_links(reel_row: Dict[str, Any], channel_id: str, message_id: Optional[int] = None) -> Dict[str, Any]:
+def attach_telegram_links(
+    reel_row: Dict[str, Any],
+    channel_id: str,
+    message_id: Optional[int] = None,
+) -> Dict[str, Any]:
     out = dict(reel_row)
     reel_id = out.get("id")
     if reel_id is not None:
         out["telegram_stream_url"] = f"/api/reels/{reel_id}/stream"
         out["stream_url"] = build_stream_link(reel_id)
+
     tg_file_id = (out.get("tg_file_id") or "").strip()
-    if tg_file_id and TELEGRAM_BOT_TOKEN:
+    if tg_file_id.startswith("mtproto:"):
+        out["telegram_file_url"] = ""
+    elif tg_file_id and TELEGRAM_BOT_TOKEN:
         try:
             file_url, _ = get_telegram_file_url(tg_file_id, force_refresh=False)
             out["telegram_file_url"] = file_url
@@ -259,6 +420,7 @@ def attach_telegram_links(reel_row: Dict[str, Any], channel_id: str, message_id:
             out["telegram_file_url"] = ""
     else:
         out["telegram_file_url"] = ""
+
     tg_link = build_tg_channel_link(channel_id, message_id=message_id)
     if tg_link:
         out["tg_message_link"] = tg_link
@@ -508,8 +670,6 @@ def probe_video_info(video_path: str) -> Dict[str, Any]:
 
 
 def _build_scale_args(width: int, height: int) -> List[str]:
-    if width <= 0 or height <= 0:
-        return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
     return ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
 
 
@@ -518,9 +678,10 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
     if not shutil.which("ffmpeg"):
         if file_size > TG_UPLOAD_LIMIT_BYTES:
             mb = round(file_size / (1024 * 1024), 1)
+            lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
             raise HTTPException(
                 status_code=413,
-                detail=f"Video ({mb} MB) Telegram upload limit (50 MB) se badi hai aur ffmpeg missing hai.",
+                detail=f"Video ({mb} MB) Telegram upload limit ({lim_mb} MB) se badi hai aur ffmpeg missing hai.",
             )
         return video_path
 
@@ -547,7 +708,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
             remux_path,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=90)
+            proc = subprocess.run(cmd, capture_output=True, timeout=300)
             if proc.returncode == 0 and os.path.exists(remux_path) and os.path.getsize(remux_path) > 0:
                 return remux_path
         except Exception:
@@ -573,7 +734,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         "-crf",
         "18",
         "-threads",
-        "1",
+        "2",
         "-pix_fmt",
         "yuv420p",
         *audio_args,
@@ -582,7 +743,7 @@ def optimize_video_for_fast_stream(video_path: str, tmpdir: str) -> str:
         crf_path,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=240)
+        proc = subprocess.run(cmd, capture_output=True, timeout=900)
         if proc.returncode == 0 and os.path.exists(crf_path) and os.path.getsize(crf_path) > 0:
             return crf_path
     except Exception:
@@ -639,11 +800,53 @@ def download_remote_thumbnail(
         return None
 
 
+async def _upload_file_mtproto(
+    file_path: str,
+    caption: str,
+    is_image: bool,
+    target_channel: str,
+    thumb_path: Optional[str] = None,
+    video_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, int]:
+    client = await get_telethon_client()
+    entity = await resolve_telethon_entity(client, target_channel)
+    safe_caption = (caption or "")[:1024]
+
+    attributes = None
+    if not is_image and DocumentAttributeVideo is not None:
+        meta = video_meta or {}
+        dur = int(round(float(meta.get("duration") or 0)))
+        w = int(meta.get("width") or 0)
+        h = int(meta.get("height") or 0)
+        if w > 0 and h > 0:
+            attributes = [
+                DocumentAttributeVideo(
+                    duration=dur,
+                    w=w,
+                    h=h,
+                    supports_streaming=True,
+                )
+            ]
+
+    msg = await client.send_file(
+        entity,
+        file=file_path,
+        caption=safe_caption,
+        force_document=is_image,
+        supports_streaming=(not is_image),
+        attributes=attributes,
+        thumb=thumb_path if (thumb_path and os.path.exists(thumb_path)) else None,
+        part_size_kb=512,
+    )
+    return f"mtproto:{target_channel}:{msg.id}", msg.id
+
+
 def upload_file_to_telegram(
     file_path: str,
     caption: str = "",
     is_image: bool = False,
     channel_id: Optional[str] = None,
+    thumb_path: Optional[str] = None,
 ) -> Tuple[str, Optional[int]]:
     target_channel = (channel_id or TELEGRAM_CHANNEL_ID or "").strip()
     if not TELEGRAM_BOT_TOKEN or not target_channel:
@@ -652,11 +855,26 @@ def upload_file_to_telegram(
     file_size = os.path.getsize(file_path)
     if file_size > TG_UPLOAD_LIMIT_BYTES:
         mb = round(file_size / (1024 * 1024), 1)
+        lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
         raise HTTPException(
             status_code=413,
-            detail=f"File size ({mb} MB) Telegram Bot API 50 MB upload limit se bada hai.",
+            detail=f"File size ({mb} MB) Telegram {lim_mb} MB upload limit se bada hai.",
         )
 
+    if MTPROTO_ENABLED:
+        vmeta = None if is_image else probe_video_info(file_path)
+        return _run_on_main_loop(
+            _upload_file_mtproto(
+                file_path=file_path,
+                caption=caption,
+                is_image=is_image,
+                target_channel=target_channel,
+                thumb_path=thumb_path,
+                video_meta=vmeta,
+            )
+        )
+
+    # Legacy HTTP Bot API fallback (used only if API_ID / API_HASH not set)
     mime_type = mimetypes.guess_type(file_path)[0] or (
         "image/jpeg" if is_image else "video/mp4"
     )
@@ -752,6 +970,176 @@ def detect_content_type(file_path: str, row: Dict[str, Any]) -> str:
     if media_type in ("image", "photo") or video_url.endswith(IMAGE_EXTS):
         return "image/jpeg"
     return "video/mp4"
+
+
+# ==================== MTPROTO RANGE STREAMING ====================
+def _parse_range_header(range_header: str, total_size: int) -> Optional[Tuple[int, int]]:
+    m = re.match(r"bytes=(\d*)-(\d*)", (range_header or "").strip(), re.I)
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if not start_s and not end_s:
+        return None
+    if start_s:
+        start = int(start_s)
+        end = int(end_s) if end_s else total_size - 1
+    else:
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        start = max(0, total_size - suffix)
+        end = total_size - 1
+    if start >= total_size:
+        return None
+    end = min(end, total_size - 1)
+    if start > end:
+        return None
+    return start, end
+
+
+async def get_mtproto_media_info(
+    channel_id: str,
+    msg_id: int,
+    row: Dict[str, Any],
+    force_refresh: bool = False,
+) -> Tuple[Any, int, str]:
+    cache_key = f"{channel_id}:{msg_id}"
+    now = time.time()
+    if not force_refresh:
+        cached = _mtproto_media_cache.get(cache_key)
+        if cached and cached[3] > now:
+            return cached[0], cached[1], cached[2]
+
+    client = await get_telethon_client()
+    entity = await resolve_telethon_entity(client, channel_id)
+    msg = await client.get_messages(entity, ids=msg_id)
+    if not msg or not msg.media or not msg.file:
+        raise HTTPException(status_code=404, detail="Telegram channel mein yeh media nahi mili.")
+
+    file_size = int(msg.file.size or 0)
+    if file_size <= 0:
+        raise HTTPException(status_code=502, detail="Telegram file size read nahi ho saka.")
+
+    mime = (msg.file.mime_type or "").lower()
+    if mime.startswith("video/") or mime.startswith("image/"):
+        content_type = mime
+    else:
+        content_type = detect_content_type(msg.file.name or "", row)
+
+    if len(_mtproto_media_cache) >= REEL_ROW_CACHE_MAX:
+        _mtproto_media_cache.clear()
+    _mtproto_media_cache[cache_key] = (
+        msg.media,
+        file_size,
+        content_type,
+        now + MTPROTO_MEDIA_CACHE_TTL,
+    )
+    return msg.media, file_size, content_type
+
+
+async def stream_mtproto_media(
+    channel_id: str,
+    msg_id: int,
+    row: Dict[str, Any],
+    request: Request,
+) -> Response:
+    media, total_size, content_type = await get_mtproto_media_info(
+        channel_id, msg_id, row, force_refresh=False
+    )
+
+    range_header = request.headers.get("range")
+    status_code = 200
+    start = 0
+    end = total_size - 1
+
+    if range_header:
+        parsed = _parse_range_header(range_header, total_size)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total_size}"},
+            )
+        start, end = parsed
+        status_code = 206
+
+    bytes_needed = (end - start) + 1
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(bytes_needed),
+        "Cache-Control": "public, max-age=86400",
+        "X-Accel-Buffering": "no",
+    }
+    if status_code == 206:
+        resp_headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=status_code,
+            media_type=content_type,
+            headers=resp_headers,
+        )
+
+    # Pick MTProto-aligned request_size (must divide 1 MB and be a multiple of 4096)
+    if bytes_needed <= 4096:
+        req_size = 4096
+    elif bytes_needed <= 64 * 1024:
+        req_size = 64 * 1024
+    else:
+        req_size = 512 * 1024
+
+    aligned_offset = (start // req_size) * req_size
+    skip_bytes = start - aligned_offset
+
+    async def iter_mtproto_bytes():
+        nonlocal media
+        client = await get_telethon_client()
+        for attempt in range(2):
+            sent = 0
+            remaining_skip = skip_bytes
+            try:
+                async for chunk in client.iter_download(
+                    media,
+                    offset=aligned_offset,
+                    request_size=req_size,
+                ):
+                    if not chunk:
+                        break
+                    if remaining_skip > 0:
+                        if len(chunk) <= remaining_skip:
+                            remaining_skip -= len(chunk)
+                            continue
+                        chunk = chunk[remaining_skip:]
+                        remaining_skip = 0
+
+                    remaining_needed = bytes_needed - sent
+                    if remaining_needed <= 0:
+                        break
+                    if len(chunk) > remaining_needed:
+                        chunk = chunk[:remaining_needed]
+
+                    yield chunk
+                    sent += len(chunk)
+                    if sent >= bytes_needed:
+                        break
+                return
+            except FileReferenceExpiredError:
+                if attempt == 0 and sent == 0:
+                    media, _, _ = await get_mtproto_media_info(
+                        channel_id, msg_id, row, force_refresh=True
+                    )
+                    continue
+                return
+            except (asyncio.CancelledError, GeneratorExit):
+                return
+            except Exception:
+                return
+
+    return StreamingResponse(
+        iter_mtproto_bytes(),
+        status_code=status_code,
+        media_type=content_type,
+        headers=resp_headers,
+    )
 
 
 # ==================== PORNHUB SHORTIES DIRECT FALLBACK ====================
@@ -854,13 +1242,8 @@ def _collect_media_candidates(
         elif fmt == "hls" or ".m3u8" in vurl.lower():
             hls_list.append((vurl, "hls", q))
 
-    def sort_key(item: Tuple[str, str, int]) -> Tuple[int, int]:
-        q = item[2]
-        under_1080 = 1 if (0 < q <= 1080 or q == 0) else 0
-        return (under_1080, q if q <= 1080 else -q)
-
-    mp4_list.sort(key=sort_key, reverse=True)
-    hls_list.sort(key=sort_key, reverse=True)
+    mp4_list.sort(key=lambda item: item[2], reverse=True)
+    hls_list.sort(key=lambda item: item[2], reverse=True)
     return mp4_list + hls_list
 
 
@@ -874,7 +1257,7 @@ def _download_hls_with_ffmpeg(m3u8_url: str, out_mp4: str, referer: str) -> bool
     ]
     for cmd in attempts:
         try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=120)
+            proc = subprocess.run(cmd, capture_output=True, timeout=600)
             if proc.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 0:
                 return True
         except Exception:
@@ -978,7 +1361,7 @@ def download_pornhub_direct_fallback(
 
         if fmt == "mp4":
             try:
-                with session.get(media_url, stream=True, timeout=60) as dl:
+                with session.get(media_url, stream=True, timeout=180) as dl:
                     if not dl.ok:
                         last_err = f"MP4 HTTP {dl.status_code}"
                         continue
@@ -989,7 +1372,7 @@ def download_pornhub_direct_fallback(
                     total = 0
                     too_big = False
                     with open(out_path, "wb") as f:
-                        for chunk in dl.iter_content(chunk_size=1024 * 256):
+                        for chunk in dl.iter_content(chunk_size=1024 * 512):
                             if not chunk:
                                 continue
                             total += len(chunk)
@@ -1003,7 +1386,7 @@ def download_pornhub_direct_fallback(
                             "thumbnail": meta_thumb,
                             "uploader": meta_uploader,
                         }
-                    last_err = "Downloaded MP4 exceeded 50 MB cap"
+                    last_err = "Downloaded MP4 exceeded upload cap"
             except Exception as exc:
                 last_err = str(exc)
         else:
@@ -1014,7 +1397,7 @@ def download_pornhub_direct_fallback(
                         "thumbnail": meta_thumb,
                         "uploader": meta_uploader,
                     }
-                last_err = "HLS remuxed MP4 exceeded 50 MB cap"
+                last_err = "HLS remuxed MP4 exceeded upload cap"
 
     raise RuntimeError(f"Pornhub direct fallback failed ({last_err or 'all streams failed'})")
 
@@ -1029,10 +1412,9 @@ def _run_ytdlp_single(
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
         "format": (
-            "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
-            "best[ext=mp4][vcodec^=avc1][height<=1080]/"
-            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
-            "best[ext=mp4][height<=1080]/"
+            "bestvideo[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+            "best[ext=mp4][vcodec^=avc1]/"
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
             "best[ext=mp4]/best"
         ),
         "merge_output_format": "mp4",
@@ -1252,8 +1634,12 @@ def _finalize_uploaded_file(
     username: str,
     title: Optional[str],
 ) -> Dict[str, Any]:
+    local_thumb: Optional[str] = None
     if not is_image:
         local_path = optimize_video_for_fast_stream(local_path, tmpdir)
+        thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+        if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
+            local_thumb = thumb_jpg
 
     fallback_title = Path(filename or ("Photo" if is_image else "Video")).stem
     final_title = clean_caption(title or fallback_title, username, fallback=fallback_title)
@@ -1263,7 +1649,11 @@ def _finalize_uploaded_file(
 
     try:
         tg_file_id, msg_id = upload_file_to_telegram(
-            local_path, caption=tg_caption, is_image=is_image, channel_id=target_channel
+            local_path,
+            caption=tg_caption,
+            is_image=is_image,
+            channel_id=target_channel,
+            thumb_path=local_thumb,
         )
     except HTTPException:
         raise
@@ -1281,13 +1671,11 @@ def _finalize_uploaded_file(
             video_url = thumb_url
         except Exception:
             thumb_url = ""
-    else:
-        thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
-        if extract_video_thumbnail_ffmpeg(local_path, thumb_jpg):
-            try:
-                thumb_url = upload_to_supabase_storage(thumb_jpg, folder="covers")
-            except Exception:
-                thumb_url = ""
+    elif local_thumb:
+        try:
+            thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
+        except Exception:
+            thumb_url = ""
 
     row = {
         "user_id": safe_user_id,
@@ -1313,7 +1701,9 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "2.13.0",
+        "version": "3.0.0-mtproto",
+        "mtproto_enabled": MTPROTO_ENABLED,
+        "upload_limit_mb": TG_UPLOAD_LIMIT_BYTES // (1024 * 1024),
         "ffmpeg": bool(shutil.which("ffmpeg")),
         "ffprobe": bool(shutil.which("ffprobe")),
         "adult_channel_configured": bool(TELEGRAM_ADULT_CHANNEL_ID),
@@ -1391,6 +1781,20 @@ def process_reel(payload: ProcessReelRequest):
 
             video_path = optimize_video_for_fast_stream(video_path, tmpdir)
 
+            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
+            local_thumb: Optional[str] = None
+            thumb_headers = (
+                {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"}
+                if platform == "pornhub"
+                else None
+            )
+            if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
+                local_thumb = thumb_jpg
+            elif info.get("thumbnail"):
+                local_thumb = download_remote_thumbnail(
+                    str(info["thumbnail"]), tmpdir, headers=thumb_headers
+                )
+
             username = pick_best_username(info, url, platform)
             raw_title_text = (payload.title or info.get("title") or info.get("description") or "").strip()
             raw_title = raw_title_text.splitlines()[0] if raw_title_text else ""
@@ -1400,7 +1804,11 @@ def process_reel(payload: ProcessReelRequest):
             tg_caption = format_telegram_caption(base_caption, url)
             try:
                 tg_file_id, msg_id = upload_file_to_telegram(
-                    video_path, caption=tg_caption, is_image=False, channel_id=target_channel
+                    video_path,
+                    caption=tg_caption,
+                    is_image=False,
+                    channel_id=target_channel,
+                    thumb_path=local_thumb,
                 )
             except HTTPException:
                 raise
@@ -1409,15 +1817,6 @@ def process_reel(payload: ProcessReelRequest):
 
             tg_link = build_tg_channel_link(target_channel, message_id=msg_id)
             thumb_url = ""
-            thumb_jpg = os.path.join(tmpdir, "thumb.jpg")
-            local_thumb: Optional[str] = None
-            thumb_headers = {"User-Agent": BROWSER_UA, "Referer": "https://www.pornhub.com/"} if platform == "pornhub" else None
-
-            if extract_video_thumbnail_ffmpeg(video_path, thumb_jpg):
-                local_thumb = thumb_jpg
-            elif info.get("thumbnail"):
-                local_thumb = download_remote_thumbnail(str(info["thumbnail"]), tmpdir, headers=thumb_headers)
-
             if local_thumb:
                 try:
                     thumb_url = upload_to_supabase_storage(local_thumb, folder="covers")
@@ -1471,14 +1870,15 @@ async def upload_reel_file(
             total_bytes = 0
             with open(local_path, "wb") as out:
                 while True:
-                    chunk = await file.read(1024 * 512)
+                    chunk = await file.read(1024 * 1024)
                     if not chunk:
                         break
                     total_bytes += len(chunk)
                     if total_bytes > TG_UPLOAD_LIMIT_BYTES:
+                        lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
                         raise HTTPException(
                             status_code=413,
-                            detail="File 50 MB Telegram Bot API limit se badi hai.",
+                            detail=f"File {lim_mb} MB Telegram limit se badi hai.",
                         )
                     out.write(chunk)
 
@@ -1581,10 +1981,27 @@ def get_reel_telegram_link(reel_id: str):
     tg_file_id = (row.get("tg_file_id") or "").strip()
     if not tg_file_id:
         raise HTTPException(status_code=404, detail="Telegram file_id missing.")
+
     target_channel = resolve_telegram_channel_id(
         str(row.get("category") or ""),
         source_url=str(row.get("source_url") or ""),
     )
+    parsed_mt = parse_mtproto_file_id(tg_file_id)
+    if parsed_mt:
+        mt_ch, mt_msg_id = parsed_mt
+        return {
+            "status": "ok",
+            "id": reel_id,
+            "source_url": row.get("source_url") or "",
+            "tg_file_id": tg_file_id,
+            "telegram_file_url": "",
+            "telegram_file_path": "",
+            "telegram_stream_url": f"/api/reels/{reel_id}/stream",
+            "stream_url": build_stream_link(reel_id),
+            "tg_channel_link": build_tg_channel_link(mt_ch, message_id=mt_msg_id),
+            "warning": "",
+        }
+
     file_url = ""
     file_path = ""
     warning = ""
@@ -1606,9 +2023,20 @@ def get_reel_telegram_link(reel_id: str):
     }
 
 
+def _open_legacy_bot_stream(tg_file_id: str, req_headers: Dict[str, str]):
+    tg_session = get_tg_session()
+    tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
+    upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
+    if upstream.status_code in (401, 403, 404):
+        upstream.close()
+        tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
+        upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
+    return upstream, tg_path
+
+
 @app.api_route("/api/reels/{reel_id}/stream", methods=["GET", "HEAD"])
-def stream_reel(reel_id: str, request: Request):
-    row = get_reel_row_cached(reel_id)
+async def stream_reel(reel_id: str, request: Request):
+    row = await run_in_threadpool(get_reel_row_cached, reel_id)
     if not row:
         raise HTTPException(status_code=404, detail="Reel not found.")
 
@@ -1619,17 +2047,28 @@ def stream_reel(reel_id: str, request: Request):
             return RedirectResponse(url=fallback_url)
         raise HTTPException(status_code=404, detail="Media file not found.")
 
+    # 1) New 2 GB MTProto media
+    parsed_mt = parse_mtproto_file_id(tg_file_id)
+    if parsed_mt:
+        if not MTPROTO_ENABLED:
+            raise HTTPException(status_code=500, detail="MTProto credentials missing on server.")
+        mt_ch, mt_msg_id = parsed_mt
+        return await stream_mtproto_media(mt_ch, mt_msg_id, row, request)
+
+    # 2) Legacy Bot API media (with automatic MTProto fallback for old >20 MB files)
     range_header = request.headers.get("range")
     req_headers = {"Range": range_header} if range_header else {}
-    tg_session = get_tg_session()
-
-    tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=False)
-    upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
-
-    if upstream.status_code in (401, 403, 404):
-        upstream.close()
-        tg_url, tg_path = get_telegram_file_url(tg_file_id, force_refresh=True)
-        upstream = tg_session.get(tg_url, headers=req_headers, stream=True, timeout=60)
+    try:
+        upstream, tg_path = await run_in_threadpool(
+            _open_legacy_bot_stream, tg_file_id, req_headers
+        )
+    except HTTPException as exc:
+        if exc.status_code == 413 and MTPROTO_ENABLED:
+            msg_link = await run_in_threadpool(fetch_reel_tg_message_link, reel_id)
+            parsed_link = parse_tg_message_link(msg_link)
+            if parsed_link:
+                return await stream_mtproto_media(parsed_link[0], parsed_link[1], row, request)
+        raise
 
     if upstream.status_code not in (200, 206):
         status = upstream.status_code
@@ -1648,7 +2087,11 @@ def stream_reel(reel_id: str, request: Request):
 
     if request.method == "HEAD":
         upstream.close()
-        return Response(status_code=upstream.status_code, media_type=content_type, headers=resp_headers)
+        return Response(
+            status_code=upstream.status_code,
+            media_type=content_type,
+            headers=resp_headers,
+        )
 
     def iter_bytes():
         try:
