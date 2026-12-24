@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 import yt_dlp
@@ -289,7 +289,7 @@ async def lifespan(app: FastAPI):
     _tg_client_lock = asyncio.Lock()
     _mtproto_fetch_sem = asyncio.Semaphore(MTPROTO_WORKERS)
     _log(
-        f"Starting v3.2.0-async-progress | mtproto={MTPROTO_ENABLED} | "
+        f"Starting v3.4.0-universal-embed | mtproto={MTPROTO_ENABLED} | "
         f"cryptg={CRYPTG_ENABLED} | workers={MTPROTO_WORKERS}"
     )
     if MTPROTO_ENABLED:
@@ -305,7 +305,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Reelgram Backend API", version="3.3.0-diskwala-full", lifespan=lifespan)
+app = FastAPI(title="Reelgram Backend API", version="3.4.0-universal-embed", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -2077,6 +2077,301 @@ def _is_direct_video_file_url(url: str) -> bool:
     low_path = (urlparse(url).path or "").lower()
     return low_path.endswith(VIDEO_EXTS)
 
+def _is_direct_hls_url(url: str) -> bool:
+    low = (url or "").lower()
+    return ".m3u8" in low
+
+
+def _base36_encode(num: int, radix: int) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if num == 0:
+        return "0"
+    if radix < 2 or radix > len(chars):
+        return str(num)
+    out = []
+    n = abs(num)
+    while n > 0:
+        n, rem = divmod(n, radix)
+        out.append(chars[rem])
+    return "".join(reversed(out))
+
+
+def _unpack_js_packer_blocks(html_text: str) -> str:
+    """Unpack Dean Edwards eval(function(p,a,c,k,e,d)...) blocks used by embed hosts."""
+    unpacked_parts: List[str] = []
+    pattern = re.compile(
+        r"eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\(\s*'((?:\\.|[^'\\])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\.|[^'\\])*)'\.split\('\|'\)",
+        re.S,
+    )
+    for m in pattern.finditer(html_text or ""):
+        try:
+            payload = m.group(1).replace("\\'", "'").replace("\\\\", "\\")
+            radix = int(m.group(2))
+            count = int(m.group(3))
+            symtab = m.group(4).split("|")
+
+            def _repl(tok_match):
+                word = tok_match.group(0)
+                try:
+                    idx = int(word, radix) if radix <= 36 else -1
+                except ValueError:
+                    idx = -1
+                if 0 <= idx < len(symtab) and symtab[idx]:
+                    return symtab[idx]
+                return word
+
+            if radix <= 36:
+                unpacked = re.sub(r"\b[0-9a-zA-Z]+\b", _repl, payload)
+            else:
+                # Base-62 style lookup table
+                lookup = {}
+                for i in range(min(count, len(symtab))):
+                    if symtab[i]:
+                        lookup[_base36_encode(i, radix)] = symtab[i]
+                unpacked = re.sub(r"\b[0-9a-zA-Z]+\b", lambda tm: lookup.get(tm.group(0), tm.group(0)), payload)
+            unpacked_parts.append(unpacked)
+        except Exception:
+            continue
+    return "\n".join(unpacked_parts)
+
+
+def _extract_stream_urls_from_text(text: str, base_url: str, out_urls: List[str]) -> None:
+    if not text:
+        return
+    normalized = html_lib.unescape(text).replace("\\/", "/")
+
+    # 1. Explicit full .m3u8 / .mp4 URLs
+    for m in re.findall(r'https?://[^\s"\'<>\\)\]]+\.(?:m3u8|mp4|mkv|webm)(?:\?[^\s"\'<>\\)\]]*)?', normalized, re.I):
+        out_urls.append(m.rstrip(",;"))
+
+    # 2. JSON / JS key-value stream fields (handles signed URLs without .mp4/.m3u8 suffix)
+    for m in re.findall(
+        r'(?:["\']?(?:streaming_url|stream_url|video_url|videoUrl|file|hls|src|source|playback_url|play_url)["\']?\s*[:=]\s*["\'])([^"\']+)(?:["\'])',
+        normalized,
+        re.I,
+    ):
+        cand = m.strip()
+        if not cand or cand.startswith("data:"):
+            continue
+        if cand.startswith("//"):
+            cand = "https:" + cand
+        elif cand.startswith("/"):
+            cand = urljoin(base_url, cand)
+        if cand.startswith(("http://", "https://")):
+            low = cand.lower()
+            if any(k in low for k in (".m3u8", ".mp4", "master", "playlist", "stream", "video", "/hls/", "mime=video")):
+                if not any(bad in low for bad in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".css", ".js", ".vtt", ".srt", "favicon")):
+                    out_urls.append(cand)
+
+    # 3. HTML <source src="..."> and <video src="...">
+    for m in re.findall(r'<(?:source|video)[^>]+src=["\']([^"\']+)["\']', normalized, re.I):
+        cand = m.strip()
+        if cand.startswith("//"):
+            cand = "https:" + cand
+        elif cand.startswith("/"):
+            cand = urljoin(base_url, cand)
+        if cand.startswith(("http://", "https://")):
+            out_urls.append(cand)
+
+
+def _extract_page_meta(page_html: str, host: str, meta: Dict[str, str]) -> None:
+    if not page_html:
+        return
+    if not meta.get("title"):
+        m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+        if not m_t:
+            m_t = re.search(r"<title[^>]*>([^<]+)</title>", page_html, re.I)
+        if m_t:
+            t = html_lib.unescape(m_t.group(1)).strip()
+            t = re.sub(r"^Watch\s+", "", t, flags=re.I).strip()
+            if t and t.lower() not in (host.lower(), "vidara", "watch"):
+                meta["title"] = t
+    if not meta.get("thumbnail"):
+        m_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+        if not m_img:
+            m_img = re.search(r'poster=["\']([^"\']+)["\']', page_html, re.I)
+        if m_img:
+            img_u = html_lib.unescape(m_img.group(1)).strip()
+            if img_u.startswith(("http://", "https://")):
+                meta["thumbnail"] = img_u
+
+
+def download_generic_embed_fallback(
+    url: str,
+    output_dir: str,
+    cookies_path: Optional[str] = None,
+    progress_hook: Optional[Any] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    origin = f"{parsed.scheme or 'https'}://{host}" if host else ""
+    referer = f"{origin}/" if origin else url
+
+    session = requests.Session()
+    req_headers = {
+        "User-Agent": BROWSER_UA,
+        "Referer": referer,
+        "Origin": origin,
+        "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    session.headers.update(req_headers)
+
+    if cookies_path and os.path.exists(cookies_path):
+        try:
+            jar = MozillaCookieJar(cookies_path)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            session.cookies.update(jar)
+        except Exception:
+            pass
+
+    found_urls: List[str] = []
+    meta: Dict[str, str] = {"title": "", "thumbnail": "", "uploader": host.replace("www.", "").split(".")[0] or "video"}
+    last_err = ""
+
+    # 1) Vidara-specific API & embed endpoints (vidara.to / vidara.so)
+    if "vidara." in host:
+        m_code = re.search(r"/(?:v|e|d|embed|watch)/([A-Za-z0-9_-]{6,32})", parsed.path or "", re.I)
+        if m_code:
+            code = m_code.group(1)
+            vidara_apis = [
+                f"{origin}/api/stream?filecode={code}",
+                f"{origin}/api/v1/stream?filecode={code}",
+                f"{origin}/api/stream/{code}",
+                f"{origin}/api/file/{code}",
+                f"{origin}/api/video/{code}",
+            ]
+            for ep in vidara_apis:
+                try:
+                    r = session.get(
+                        ep,
+                        headers={**req_headers, "Referer": url, "Accept": "application/json, text/plain, */*"},
+                        timeout=15,
+                    )
+                    if not r.ok or not r.text:
+                        continue
+                    try:
+                        data = r.json()
+                        _collect_urls_from_json_tree(data, found_urls, meta)
+                    except Exception:
+                        _extract_stream_urls_from_text(r.text, ep, found_urls)
+                    if found_urls:
+                        break
+                except Exception as exc:
+                    last_err = str(exc)
+
+            # Also try embed page if /v/ was given
+            if not found_urls and "/e/" not in (parsed.path or "").lower():
+                try:
+                    embed_url = f"{origin}/e/{code}"
+                    r = session.get(embed_url, timeout=20)
+                    if r.ok and r.text:
+                        _extract_page_meta(r.text, host, meta)
+                        unpacked = _unpack_js_packer_blocks(r.text)
+                        _extract_stream_urls_from_text(r.text + "\n" + unpacked, embed_url, found_urls)
+                except Exception as exc:
+                    last_err = str(exc)
+
+    # 2) Fetch the target URL HTML + unpack JS + inspect 1-level iframes
+    if not found_urls:
+        try:
+            r = session.get(url, timeout=20)
+            if r.ok and r.text:
+                page_html = r.text
+                _extract_page_meta(page_html, host, meta)
+                unpacked = _unpack_js_packer_blocks(page_html)
+                _extract_stream_urls_from_text(page_html + "\n" + unpacked, url, found_urls)
+
+                if not found_urls:
+                    iframes = re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', page_html, re.I)
+                    for ifr in iframes[:2]:
+                        ifr_u = urljoin(url, html_lib.unescape(ifr.strip()))
+                        if not ifr_u.startswith(("http://", "https://")) or ifr_u == url:
+                            continue
+                        try:
+                            ir = session.get(ifr_u, headers={**req_headers, "Referer": url}, timeout=15)
+                            if ir.ok and ir.text:
+                                _extract_page_meta(ir.text, host, meta)
+                                i_unpacked = _unpack_js_packer_blocks(ir.text)
+                                _extract_stream_urls_from_text(ir.text + "\n" + i_unpacked, ifr_u, found_urls)
+                                if found_urls:
+                                    break
+                        except Exception:
+                            continue
+            else:
+                last_err = f"HTTP {r.status_code}"
+        except Exception as exc:
+            last_err = str(exc)
+
+    candidates = _rank_media_candidate_urls(found_urls)
+    if not candidates:
+        raise RuntimeError(
+            f"Unsupported site ({host}): direct .m3u8/.mp4 stream extract nahi hua"
+            + (f" ({last_err[:80]})" if last_err else "")
+            + ". Chrome tab mein F12 -> Network -> 'm3u8' ya 'mp4' filter karke stream URL copy & paste karein."
+        )
+
+    stream_headers = {
+        "User-Agent": BROWSER_UA,
+        "Referer": url,
+        "Origin": origin,
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    out_path = os.path.join(output_dir, f"embed_{uuid.uuid4().hex[:8]}.mp4")
+
+    for media_url, fmt in candidates:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        if fmt == "mp4":
+            try:
+                if _download_direct_mp4_stream(
+                    media_url,
+                    out_path,
+                    session=session,
+                    headers=stream_headers,
+                    progress_hook=progress_hook,
+                ):
+                    return out_path, {
+                        "title": meta.get("title") or host,
+                        "thumbnail": meta.get("thumbnail") or "",
+                        "uploader": meta.get("uploader") or host,
+                    }
+            except HTTPException:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+        else:
+            try:
+                dl_path, info = _run_ytdlp_single(
+                    media_url,
+                    output_dir,
+                    "other",
+                    cookies_path=cookies_path,
+                    progress_hook=progress_hook,
+                    extra_headers=stream_headers,
+                )
+                if meta.get("title") and not info.get("title"):
+                    info["title"] = meta["title"]
+                if meta.get("thumbnail") and not info.get("thumbnail"):
+                    info["thumbnail"] = meta["thumbnail"]
+                if meta.get("uploader") and not info.get("uploader"):
+                    info["uploader"] = meta["uploader"]
+                return dl_path, info
+            except Exception as exc:
+                last_err = str(exc)
+                if _download_hls_with_ffmpeg(media_url, out_path, url):
+                    if os.path.getsize(out_path) <= TG_UPLOAD_LIMIT_BYTES:
+                        return out_path, {
+                            "title": meta.get("title") or host,
+                            "thumbnail": meta.get("thumbnail") or "",
+                            "uploader": meta.get("uploader") or host,
+                        }
+
+    raise RuntimeError(f"Extracted stream download nahi hua ({last_err[:160]}).")
+
 
 # ==================== DOWNLOADERS (yt-dlp + gallery-dl) ====================
 def _run_ytdlp_single(
@@ -2085,6 +2380,7 @@ def _run_ytdlp_single(
     platform: str,
     cookies_path: Optional[str] = None,
     progress_hook: Optional[Any] = None,
+    extra_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     ydl_opts: Dict[str, Any] = {
         "outtmpl": os.path.join(output_dir, "%(id)s.%(ext)s"),
@@ -2114,6 +2410,10 @@ def _run_ytdlp_single(
             "Referer": "https://www.diskwala.com/",
             "Accept-Language": "en-US,en;q=0.9",
         }
+    if extra_headers:
+        merged_hdrs = dict(ydl_opts.get("http_headers") or {})
+        merged_hdrs.update(extra_headers)
+        ydl_opts["http_headers"] = merged_hdrs
     if cookies_path and os.path.exists(cookies_path):
         ydl_opts["cookiefile"] = cookies_path
     if progress_hook is not None:
@@ -2199,7 +2499,22 @@ def download_video_with_ytdlp(
             except Exception as fb_exc:
                 raise RuntimeError(f"yt-dlp error: {last_exc}; fallback error: {fb_exc}")
 
-    return _run_ytdlp_single(url, output_dir, platform, cookies_path=cookies_path, progress_hook=progress_hook)
+    try:
+        return _run_ytdlp_single(url, output_dir, platform, cookies_path=cookies_path, progress_hook=progress_hook)
+    except Exception as ytdlp_exc:
+        if _is_direct_hls_url(url):
+            out_path = os.path.join(output_dir, f"hls_{uuid.uuid4().hex[:8]}.mp4")
+            p_u = urlparse(url)
+            hls_ref = f"{p_u.scheme or 'https'}://{p_u.netloc}/" if p_u.netloc else url
+            if _download_hls_with_ffmpeg(url, out_path, hls_ref):
+                return out_path, {"title": Path(p_u.path).stem or "HLS Video", "thumbnail": "", "uploader": platform}
+        if platform == "other":
+            err_low = strip_ansi(ytdlp_exc).lower()
+            if "unsupported url" in err_low or "no video" in err_low or "vidara." in (urlparse(url).netloc or "").lower():
+                return download_generic_embed_fallback(
+                    url, output_dir, cookies_path=cookies_path, progress_hook=progress_hook
+                )
+        raise
 
 
 def download_photos_with_gallery_dl(
@@ -2814,7 +3129,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "3.3.0-diskwala-full",
+        "version": "3.4.0-universal-embed",
         "mtproto_enabled": MTPROTO_ENABLED,
         "cryptg_enabled": CRYPTG_ENABLED,
         "mtproto_workers": MTPROTO_WORKERS,
