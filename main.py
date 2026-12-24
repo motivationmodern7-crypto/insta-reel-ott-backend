@@ -78,6 +78,9 @@ YT_COOKIES_B64 = (os.getenv("YT_COOKIES_B64") or "").strip()
 FB_COOKIES_B64 = (os.getenv("FB_COOKIES_B64") or "").strip()
 TT_COOKIES_B64 = (os.getenv("TT_COOKIES_B64") or "").strip()
 PH_COOKIES_B64 = (os.getenv("PH_COOKIES_B64") or "").strip()
+DISKWALA_COOKIES_B64 = (os.getenv("DISKWALA_COOKIES_B64") or "").strip()
+DISKWALA_API_URL = (os.getenv("DISKWALA_API_URL") or "").strip()
+DISKWALA_API_KEY = (os.getenv("DISKWALA_API_KEY") or "").strip()
 
 ALLOWED_ORIGINS_ENV = (os.getenv("ALLOWED_ORIGINS") or "*").strip()
 ALLOWED_ORIGINS = (
@@ -94,6 +97,7 @@ TG_MTPROTO_LIMIT_BYTES = 2000 * 1024 * 1024      # Telegram MTProto bot cap (200
 TG_UPLOAD_LIMIT_BYTES = TG_MTPROTO_LIMIT_BYTES if MTPROTO_ENABLED else TG_BOT_API_LIMIT_BYTES
 TG_GETFILE_LIMIT_BYTES = 20 * 1024 * 1024        # Legacy HTTP Bot API getFile cap (20 MB)
 ADULT_CATEGORY = "Adult"
+ADULT_FULL_CATEGORY = "18+ Adult Full"
 
 # Streaming speed & cache tuning
 MTPROTO_BLOCK_SIZE = 512 * 1024                  # 512 KB aligned MTProto block
@@ -301,7 +305,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="Reelgram Backend API", version="3.2.0-async-progress", lifespan=lifespan)
+app = FastAPI(title="Reelgram Backend API", version="3.3.0-diskwala-full", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -396,15 +400,29 @@ class UpdateCategoryRequest(BaseModel):
 
 
 # ==================== URL, USERNAME & TEXT HELPERS ====================
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: Any) -> str:
+    return _ANSI_RE.sub("", str(text or "")).strip()
+
+
+def is_adult_full_category(raw: Optional[str]) -> bool:
+    txt = re.sub(r"\s+", " ", (raw or "").strip().lower())
+    return txt in ("18+ adult full", "adult full", "18+ full")
+
+
 def is_adult_category(raw: Optional[str]) -> bool:
     txt = (raw or "").strip().lower()
-    return bool(re.match(r"^(adult|18\+|nsfw)\b", txt, re.I))
+    return is_adult_full_category(txt) or bool(re.match(r"^(adult|18\+|nsfw)\b", txt, re.I))
 
 
 def clean_category(raw: Optional[str]) -> str:
     txt = re.sub(r"\s+", " ", (raw or "").strip())
     if not txt:
         return "General"
+    if is_adult_full_category(txt):
+        return ADULT_FULL_CATEGORY
     if is_adult_category(txt):
         return ADULT_CATEGORY
     return txt[0].upper() + txt[1:]
@@ -431,6 +449,18 @@ def extract_pornhub_key(raw_url: str) -> str:
     return m.group(1) if m else ""
 
 
+def extract_diskwala_id(raw_url: str) -> str:
+    m = re.search(
+        r"diskwala\.com/(?:app|file|video|v|share|watch)/([A-Za-z0-9_-]{8,64})",
+        raw_url or "",
+        re.I,
+    )
+    if m:
+        return m.group(1)
+    m_q = re.search(r"diskwala\.com/[^?]*\?(?:.*&)?(?:id|file_id|fileId)=([A-Za-z0-9_-]{8,64})", raw_url or "", re.I)
+    return m_q.group(1) if m_q else ""
+
+
 def detect_platform(url: str) -> str:
     host = (urlparse(url).netloc or "").lower()
     if "instagram.com" in host or "instagr.am" in host:
@@ -443,6 +473,8 @@ def detect_platform(url: str) -> str:
         return "facebook"
     if "pornhub." in host or "pornhubpremium." in host:
         return "pornhub"
+    if "diskwala." in host:
+        return "diskwala"
     return "other"
 
 
@@ -635,6 +667,10 @@ def extract_media_key(raw_url: str) -> str:
     if ph_key:
         return f"ph:{ph_key.lower()}"
 
+    dw_id = extract_diskwala_id(u)
+    if dw_id:
+        return f"dw:{dw_id.lower()}"
+
     parsed = urlparse(u)
     clean_path = parsed.path.rstrip("/").lower()
     return f"{parsed.netloc.lower().replace('www.', '')}{clean_path}"
@@ -676,6 +712,7 @@ def write_platform_cookies(platform: str, tmpdir: str) -> Optional[str]:
         "facebook": FB_COOKIES_B64,
         "tiktok": TT_COOKIES_B64,
         "pornhub": PH_COOKIES_B64,
+        "diskwala": DISKWALA_COOKIES_B64,
     }
     b64_val = b64_map.get(platform) or ""
     if not b64_val:
@@ -1711,6 +1748,336 @@ def download_pornhub_direct_fallback(
     raise RuntimeError(f"Pornhub direct fallback failed ({last_err or 'all streams failed'})")
 
 
+
+# ==================== DISKWALA & DIRECT MEDIA STREAM RESOLVER ====================
+def _collect_urls_from_json_tree(obj: Any, out_urls: List[str], meta: Dict[str, str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if isinstance(v, str):
+                vs = v.strip()
+                if not vs:
+                    continue
+                if vs.startswith("http://") or vs.startswith("https://"):
+                    if any(t in kl for t in ("thumb", "poster", "image", "cover", "preview")):
+                        if not meta.get("thumbnail"):
+                            meta["thumbnail"] = vs
+                    elif any(
+                        t in kl
+                        for t in (
+                            "video",
+                            "stream",
+                            "download",
+                            "play",
+                            "hls",
+                            "m3u8",
+                            "mp4",
+                            "file_url",
+                            "fileurl",
+                            "direct",
+                            "src",
+                            "url",
+                            "link",
+                        )
+                    ) or re.search(r"\.(?:mp4|m3u8|mkv|mov|webm)(?:[?#]|$)", vs, re.I):
+                        if not any(
+                            bad in vs.lower()
+                            for bad in (
+                                "diskwala.com/app/",
+                                "play.google.com",
+                                "apple.com",
+                                "t.me/",
+                                "favicon",
+                                ".png",
+                                ".jpg",
+                                ".jpeg",
+                                ".webp",
+                                ".svg",
+                                ".css",
+                                ".js",
+                            )
+                        ):
+                            out_urls.append(vs)
+                elif kl in ("title", "name", "filename", "file_name", "caption") and not meta.get("title"):
+                    if len(vs) >= 2 and not vs.startswith("http"):
+                        meta["title"] = vs
+                elif kl in ("uploader", "author", "username", "owner", "channel") and not meta.get("uploader"):
+                    if len(vs) >= 2 and not vs.startswith("http"):
+                        meta["uploader"] = vs
+            elif isinstance(v, (dict, list)):
+                _collect_urls_from_json_tree(v, out_urls, meta)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_urls_from_json_tree(item, out_urls, meta)
+
+
+def _download_direct_mp4_stream(
+    media_url: str,
+    out_path: str,
+    session: Optional[requests.Session] = None,
+    headers: Optional[Dict[str, str]] = None,
+    progress_hook: Optional[Any] = None,
+) -> bool:
+    sess = session or requests.Session()
+    req_headers = {"User-Agent": BROWSER_UA}
+    if headers:
+        req_headers.update(headers)
+    t0 = time.time()
+    with sess.get(media_url, headers=req_headers, stream=True, timeout=(20, 300), allow_redirects=True) as dl:
+        if not dl.ok:
+            raise RuntimeError(f"Direct stream HTTP {dl.status_code}")
+        ctype = (dl.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype or "application/json" in ctype:
+            raise RuntimeError(f"Expected video stream, got {ctype}")
+        total = int(dl.headers.get("Content-Length") or 0)
+        if total > TG_UPLOAD_LIMIT_BYTES:
+            lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
+            raise HTTPException(
+                status_code=413,
+                detail=f"Video ({round(total / (1024 * 1024), 1)} MB) Telegram {lim_mb} MB limit se badi hai.",
+            )
+        done = 0
+        with open(out_path, "wb") as f:
+            for chunk in dl.iter_content(chunk_size=512 * 1024):
+                if not chunk:
+                    continue
+                done += len(chunk)
+                if done > TG_UPLOAD_LIMIT_BYTES:
+                    lim_mb = TG_UPLOAD_LIMIT_BYTES // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Video Telegram {lim_mb} MB limit se badi hai.",
+                    )
+                f.write(chunk)
+                if progress_hook is not None:
+                    elapsed = max(0.1, time.time() - t0)
+                    spd = done / elapsed
+                    eta = int((total - done) / spd) if (total > done and spd > 0) else None
+                    try:
+                        progress_hook(
+                            {
+                                "status": "downloading",
+                                "downloaded_bytes": done,
+                                "total_bytes": total or None,
+                                "speed": spd,
+                                "eta": eta,
+                            }
+                        )
+                    except Exception:
+                        pass
+        if done <= 0:
+            raise RuntimeError("Empty stream downloaded")
+        if progress_hook is not None:
+            try:
+                progress_hook({"status": "finished", "downloaded_bytes": done, "total_bytes": done})
+            except Exception:
+                pass
+    return True
+
+
+def _rank_media_candidate_urls(urls: List[str]) -> List[Tuple[str, str]]:
+    seen = set()
+    mp4s: List[Tuple[str, str]] = []
+    hls: List[Tuple[str, str]] = []
+    others: List[Tuple[str, str]] = []
+    for raw in urls:
+        u = html_lib.unescape(str(raw or "")).replace("\\/", "/").strip()
+        if not u.startswith(("http://", "https://")) or u in seen:
+            continue
+        seen.add(u)
+        low = u.lower()
+        path_only = low.split("?")[0]
+        if ".m3u8" in low:
+            hls.append((u, "hls"))
+        elif path_only.endswith(VIDEO_EXTS) or "mime=video" in low or "/download" in low or "videoplayback" in low:
+            mp4s.append((u, "mp4"))
+        else:
+            others.append((u, "mp4"))
+    return mp4s + hls + others
+
+
+def download_diskwala_video(
+    url: str,
+    output_dir: str,
+    cookies_path: Optional[str] = None,
+    progress_hook: Optional[Any] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    dw_id = extract_diskwala_id(url)
+    session = requests.Session()
+    base_headers = {
+        "User-Agent": BROWSER_UA,
+        "Referer": "https://www.diskwala.com/",
+        "Origin": "https://www.diskwala.com",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    session.headers.update(base_headers)
+
+    if cookies_path and os.path.exists(cookies_path):
+        try:
+            jar = MozillaCookieJar(cookies_path)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            session.cookies.update(jar)
+        except Exception:
+            pass
+
+    found_urls: List[str] = []
+    meta: Dict[str, str] = {"title": "", "thumbnail": "", "uploader": "diskwala"}
+    last_err = ""
+
+    # 1) Optional external Diskwala extractor API (env: DISKWALA_API_URL + optional DISKWALA_API_KEY)
+    if DISKWALA_API_URL:
+        api_headers = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
+        if DISKWALA_API_KEY:
+            api_headers["x-api-key"] = DISKWALA_API_KEY
+            api_headers["Authorization"] = f"Bearer {DISKWALA_API_KEY}"
+        for method in ("POST", "GET"):
+            try:
+                if method == "POST":
+                    r = session.post(
+                        DISKWALA_API_URL,
+                        json={"url": url, "id": dw_id},
+                        headers=api_headers,
+                        timeout=25,
+                    )
+                else:
+                    sep = "&" if "?" in DISKWALA_API_URL else "?"
+                    r = session.get(
+                        f"{DISKWALA_API_URL}{sep}url={requests.utils.quote(url, safe='')}",
+                        headers=api_headers,
+                        timeout=25,
+                    )
+                if r.ok:
+                    data = r.json()
+                    _collect_urls_from_json_tree(data, found_urls, meta)
+                    if found_urls:
+                        break
+            except Exception as exc:
+                last_err = str(exc)
+
+    # 2) Probe Diskwala public metadata/API endpoints
+    if not found_urls and dw_id:
+        api_endpoints = [
+            f"https://udapi.diskwala.com/api/v1/file/{dw_id}",
+            f"https://udapi.diskwala.com/api/file/{dw_id}",
+            f"https://udapi.diskwala.com/file/{dw_id}",
+            f"https://udapi.diskwala.com/api/v1/fileInfo?id={dw_id}",
+            f"https://api.diskwala.com/api/v1/file/{dw_id}",
+        ]
+        for ep in api_endpoints:
+            try:
+                r = session.get(ep, timeout=15)
+                if not r.ok or not r.text:
+                    continue
+                try:
+                    data = r.json()
+                    _collect_urls_from_json_tree(data, found_urls, meta)
+                    if found_urls:
+                        break
+                except Exception:
+                    continue
+            except Exception as exc:
+                last_err = str(exc)
+
+    # 3) Probe the Diskwala web page HTML & embedded JSON/Next.js state
+    if not found_urls:
+        try:
+            r = session.get(url, headers={**base_headers, "Accept": "text/html,application/xhtml+xml,*/*"}, timeout=20)
+            if r.ok and r.text:
+                page_html = r.text
+                if not meta["title"]:
+                    m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+                    if not m_t:
+                        m_t = re.search(r"<title[^>]*>([^<]+)</title>", page_html, re.I)
+                    if m_t:
+                        t_clean = html_lib.unescape(m_t.group(1)).strip()
+                        if t_clean.lower() not in ("diskwala", "disk wala"):
+                            meta["title"] = t_clean
+                if not meta["thumbnail"]:
+                    m_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page_html, re.I)
+                    if m_img:
+                        meta["thumbnail"] = html_lib.unescape(m_img.group(1)).strip()
+
+                m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', page_html, re.S | re.I)
+                if m_next:
+                    try:
+                        _collect_urls_from_json_tree(json.loads(m_next.group(1)), found_urls, meta)
+                    except Exception:
+                        pass
+
+                for m_url in re.findall(r'https?://[^\s"\'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\]*)?', page_html, re.I):
+                    found_urls.append(m_url)
+        except Exception as exc:
+            last_err = str(exc)
+
+    candidates = _rank_media_candidate_urls(found_urls)
+    if not candidates:
+        raise RuntimeError(
+            "Diskwala direct stream extract nahi hua (Diskwala Play Integrity / app-only protected hai). "
+            "Browser mein video download karke 'Upload File' tab se dalein, ya Chrome F12 Network tab se .mp4/.m3u8 link copy karke paste karein"
+            + (f" ({last_err[:100]})" if last_err else ".")
+        )
+
+    out_path = os.path.join(output_dir, f"dw_{dw_id or uuid.uuid4().hex[:8]}.mp4")
+    for media_url, fmt in candidates:
+        if os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        if fmt == "mp4":
+            try:
+                if _download_direct_mp4_stream(
+                    media_url,
+                    out_path,
+                    session=session,
+                    headers={"Referer": "https://www.diskwala.com/"},
+                    progress_hook=progress_hook,
+                ):
+                    return out_path, {
+                        "title": meta.get("title") or f"Diskwala {dw_id}".strip(),
+                        "thumbnail": meta.get("thumbnail") or "",
+                        "uploader": meta.get("uploader") or "diskwala",
+                    }
+            except HTTPException:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+        else:
+            try:
+                dl_path, info = _run_ytdlp_single(
+                    media_url,
+                    output_dir,
+                    "diskwala",
+                    cookies_path=cookies_path,
+                    progress_hook=progress_hook,
+                )
+                if meta.get("title") and not info.get("title"):
+                    info["title"] = meta["title"]
+                if meta.get("thumbnail") and not info.get("thumbnail"):
+                    info["thumbnail"] = meta["thumbnail"]
+                return dl_path, info
+            except Exception as exc:
+                last_err = str(exc)
+                if _download_hls_with_ffmpeg(media_url, out_path, "https://www.diskwala.com/"):
+                    if os.path.getsize(out_path) <= TG_UPLOAD_LIMIT_BYTES:
+                        return out_path, {
+                            "title": meta.get("title") or f"Diskwala {dw_id}".strip(),
+                            "thumbnail": meta.get("thumbnail") or "",
+                            "uploader": meta.get("uploader") or "diskwala",
+                        }
+
+    raise RuntimeError(
+        f"Diskwala stream download nahi hua ({last_err or 'all stream links failed'}). "
+        "Please 'Upload File' tab se upload karein."
+    )
+
+
+def _is_direct_video_file_url(url: str) -> bool:
+    low_path = (urlparse(url).path or "").lower()
+    return low_path.endswith(VIDEO_EXTS)
+
+
 # ==================== DOWNLOADERS (yt-dlp + gallery-dl) ====================
 def _run_ytdlp_single(
     target_url: str,
@@ -1731,6 +2098,7 @@ def _run_ytdlp_single(
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "nocolor": True,
         "retries": 3,
         "socket_timeout": 30,
     }
@@ -1738,6 +2106,12 @@ def _run_ytdlp_single(
         ydl_opts["http_headers"] = {
             "User-Agent": BROWSER_UA,
             "Referer": "https://www.pornhub.com/",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+    elif platform == "diskwala":
+        ydl_opts["http_headers"] = {
+            "User-Agent": BROWSER_UA,
+            "Referer": "https://www.diskwala.com/",
             "Accept-Language": "en-US,en;q=0.9",
         }
     if cookies_path and os.path.exists(cookies_path):
@@ -1776,6 +2150,23 @@ def download_video_with_ytdlp(
     cookies_path: Optional[str] = None,
     progress_hook: Optional[Any] = None,
 ) -> Tuple[str, Dict[str, Any]]:
+    if platform == "diskwala":
+        return download_diskwala_video(
+            url, output_dir, cookies_path=cookies_path, progress_hook=progress_hook
+        )
+
+    if _is_direct_video_file_url(url):
+        ext = Path(urlparse(url).path).suffix.lower() or ".mp4"
+        out_path = os.path.join(output_dir, f"direct_{uuid.uuid4().hex[:8]}{ext}")
+        try:
+            if _download_direct_mp4_stream(url, out_path, progress_hook=progress_hook):
+                stem = Path(urlparse(url).path).stem or "Direct Video"
+                return out_path, {"title": stem, "thumbnail": "", "uploader": platform}
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
     if platform == "pornhub":
         ph_key = extract_pornhub_key(url)
         if ph_key:
@@ -2279,7 +2670,7 @@ def _run_process_reel_job(job_id: str, url: str, user_id: str, category: str, ti
                         err_msg = f"Video aur Photo dono download nahi ho sake: {gdl_err}"
                         _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
                         return
-                err_msg = f"Download failed: {str(ytdlp_err)[:350]}"
+                err_msg = f"Download failed: {strip_ansi(ytdlp_err)[:350]}"
                 _update_job(job_id, status="error", stage="error", progress=100, error=err_msg, message=err_msg)
                 return
 
@@ -2423,7 +2814,7 @@ def health_check():
     return {
         "status": "ok",
         "service": "reelgram-backend",
-        "version": "3.2.0-async-progress",
+        "version": "3.3.0-diskwala-full",
         "mtproto_enabled": MTPROTO_ENABLED,
         "cryptg_enabled": CRYPTG_ENABLED,
         "mtproto_workers": MTPROTO_WORKERS,
@@ -2443,7 +2834,8 @@ def process_reel(payload: ProcessReelRequest):
 
     user_id = (payload.user_id or "default-user").strip() or "default-user"
     platform = detect_platform(url)
-    category = ADULT_CATEGORY if platform == "pornhub" else clean_category(payload.category)
+    cleaned_cat = clean_category(payload.category)
+    category = cleaned_cat if (platform != "pornhub" or is_adult_category(cleaned_cat)) else ADULT_CATEGORY
     target_channel = resolve_telegram_channel_id(category, platform=platform, source_url=url)
 
     dup = find_existing_duplicate(url, user_id)
@@ -2503,7 +2895,7 @@ def process_reel(payload: ProcessReelRequest):
                             status_code=400,
                             detail=f"Video aur Photo dono download nahi ho sake: {gdl_err}",
                         )
-                raise HTTPException(status_code=400, detail=f"Download failed: {str(ytdlp_err)[:350]}")
+                raise HTTPException(status_code=400, detail=f"Download failed: {strip_ansi(ytdlp_err)[:350]}")
 
             _log("Optimizing video for faststart...")
             video_path = optimize_video_for_fast_stream(video_path, tmpdir)
@@ -2639,7 +3031,8 @@ def process_reel_async(payload: ProcessReelRequest):
 
     user_id = (payload.user_id or "default-user").strip() or "default-user"
     platform = detect_platform(url)
-    category = ADULT_CATEGORY if platform == "pornhub" else clean_category(payload.category)
+    cleaned_cat = clean_category(payload.category)
+    category = cleaned_cat if (platform != "pornhub" or is_adult_category(cleaned_cat)) else ADULT_CATEGORY
     dedup_key = f"{user_id}:{extract_media_key(url) or normalize_url_comparable(url)}"
 
     existing_job = _find_active_job_by_key(dedup_key)
